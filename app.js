@@ -1,5 +1,6 @@
 import {HttpTransport} from './transport.js';
 import {copy} from './i18n.js';
+import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
 
 const pages = ['home','attendance','loans','inventory','registry','history','reports','connection','backup'];
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
@@ -13,6 +14,10 @@ let selectedRow;
 let report;
 let history;
 let filter = {};
+let historyScope = "";
+let historyOffset = 0;
+let importPreview;
+const xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const screen = document.querySelector('#screen');
 const flash = document.querySelector('#flash');
 const t = key => copy[key]?.[language === 'en' ? 1 : 0] ?? String(key);
@@ -123,17 +128,50 @@ async function refresh(client = api, reloadCatalog = false) {
   ]);
   if (client === api) { state = current; catalog = records; }
 }
+
+async function loadReport(client,filters) {
+  const merged = {attendance:[],unmatchedExits:[],activityHours:[]};
+  const rounds = new Map();
+  const query = new URLSearchParams(filters);
+  let revision, offset = 0;
+  for (;;) {
+    query.set('offset',String(offset));
+    const slice = await client.request('report?'+query);
+    if (revision !== undefined && slice.revision !== revision) throw new Error('REPORT_CHANGED');
+    revision = slice.revision;
+    for (const row of slice.attendance) {
+      const key = JSON.stringify([row.subjectId,row.year,row.term,row.occurrence]);
+      if (!rounds.has(key)) rounds.set(key,{...row,present:[],absent:[]});
+      rounds.get(key).present.push(...row.present);
+      rounds.get(key).absent.push(...row.absent);
+    }
+    merged.unmatchedExits.push(...slice.unmatchedExits);
+    merged.activityHours.push(...slice.activityHours);
+    if (slice.nextOffset == null) break;
+    if (!Number.isSafeInteger(slice.nextOffset) || slice.nextOffset <= offset) throw new Error('REPORT_CHANGED');
+    offset = slice.nextOffset;
+  }
+  merged.attendance = [...rounds.values()];
+  return merged;
+}
 async function updateView() {
-  if (page === 'history') history = await api.request('history');
+  if (page === 'history') {
+    const query = new URLSearchParams({offset:String(historyOffset)});
+    if (historyScope) {
+      const [key,value] = historyScope.split(':');
+      query.set(key,value);
+    }
+    history = await api.request('history?'+query);
+  }
   if (page === 'reports') {
-    const query = new URLSearchParams(filter).toString();
-    report = await api.request('report' + (query ? '?' + query : ''));
+    report = await loadReport(api,filter);
   }
   render();
 }
 async function navigate(next) {
   flash.hidden = true;
   page = next;
+  if (page === 'history') historyOffset = 0;
   render();
   if (api && ['history','reports'].includes(page)) await updateView();
 }
@@ -156,6 +194,7 @@ async function watch(client, signal) {
       const rejection = feed.events.at(-1);
       if (wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
       if (wasActive && !state.session && feed.events.some(event => event.type === 'session.closed')) status('saved');
+      if (page === 'reports' && !feed.reset && !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) continue;
       if (['home','connection','backup','history','reports'].includes(page) ||
           (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView();
     } catch {
@@ -164,12 +203,27 @@ async function watch(client, signal) {
     }
   }
 }
+function setupLink() {
+  if (location.protocol !== 'https:' && !['localhost','127.0.0.1'].includes(location.hostname)) return element('span');
+  const link = element('a',t('wifiSetup'));
+  link.href = 'https://192.168.4.1/setup';
+  link.target = '_blank'; link.rel = 'noopener noreferrer';
+  return panel(element('p',t('wifiSetupHint')),link);
+}
 function connection() {
   if (api) return panel(
     element('h2',t('connected')), element('p',state.device.hostname + ' · ' + state.device.ip),
+    ...(state.role === 'admin' && state.capabilities?.includes('wifi-recovery') ? [button('wifiRecovery',async () => {
+      await api.request('provision/recover',{}); status('wifiRecoveryHint');
+    },'secondary')] : []),
+    ...(state.role === 'admin' && state.device.clockValid === false && state.capabilities?.includes('clock-bootstrap') ?
+      [button('setClock',async () => {
+        await api.request('clock',{epoch:Math.floor(Date.now()/1000)}); await refresh(); render();
+      },'secondary')] : []),
+    ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
     button('disconnect', () => {
       eventLoop?.abort(); api = state = catalog = history = report = selectedRow = undefined;
-      filter = {}; render();
+      filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
   return panel(element('p',t('hint'),'muted'), form([
@@ -183,7 +237,7 @@ function connection() {
     status('connected');
     await navigate('home');
     void watch(candidate,eventLoop.signal);
-  }));
+  }),setupLink());
 }
 function workflows(kind) {
   const session = state.session;
@@ -206,7 +260,7 @@ function workflows(kind) {
   const awaiting = session.stage === 'await_teacher';
   const prompt = awaiting ? 'scanTeacher' : kind === 'attendance' ? 'scanStudents' :
     session.mode === 'student' ? 'scanLoans' : 'scanItems';
-  const parts = [element('h2',t(prompt)),element('p',t('count')+' · '+session.records.length)];
+  const parts = [element('h2',t(prompt)),element('p',t('count')+' · '+(session.recordCount ?? session.records.length))];
   if (kind === 'inventory' && !awaiting) {
     parts.push(element('p',t('found')+' · '+session.found+'   /   '+t('missing')+' · '+session.missing.length));
     if (session.missing.length) parts.push(element('p',session.missing.map(id => displayName('items',id)).join(', ')));
@@ -235,7 +289,7 @@ function registry() {
   if (!enabled.includes(entity)) entity = 'subjects';
   const tabs = element('div',undefined,'actions');
   for (const type of enabled) tabs.append(button(type,() => {
-    entity = type; selectedRow = undefined; render();
+    entity = type; selectedRow = undefined; importPreview = undefined; render();
   },entity === type ? '' : 'secondary'));
   const row = selectedRow;
   const fields = [input('id',entity === 'cards' ? 'uid' : 'id',row?.id ?? '')];
@@ -250,7 +304,9 @@ function registry() {
     input('year','year',row?.year ?? '', 'number', true),
     select('term','term',['1','2','3'].map(value => [value,value]),String(row?.term ?? '1')),
     select('roster','roster',options('people',person => person.role === 'student'),row?.roster ?? [],true));
-  if (state.role === 'admin') fields.push(select('operation','operation',choices(['save','suspend','delete']),'save'));
+  if (state.role === 'admin') fields.push(select('operation','operation',
+    choices(entity === 'cards' && state.capabilities?.includes('card-lifecycle') ?
+      ['save','suspend','delete','revoke'] : ['save','suspend','delete']),'save'));
   const edit = form(fields,'apply',async data => {
     const input = {...Object.fromEntries(data),operation:data.get('operation') ?? 'save'};
     if (!input.nameEn) delete input.nameEn;
@@ -263,20 +319,77 @@ function registry() {
   });
   const rows = (catalog?.[entity] ?? []).filter(record => !record.deleted).map(record => [
     record.id,rowName(record) || displayName('people',record.personId),
-    record.active === false ? t('suspend') : '—',button('edit',() => {
+    record.revoked ? t('revoked') : record.active === false ? t('suspend') : '—',button('edit',() => {
       selectedRow = record; render(); screen.querySelector('[name=id]')?.focus();
     },'secondary'),
   ]);
-  return panel(tabs,element('h2',t(entity)),edit,table(['id','name','operation','edit'],rows));
+  const extra = [];
+  if (state.role === 'admin' && state.capabilities?.includes('bulk-import') && ['people','items'].includes(entity)) {
+    extra.push(importView(entity === 'people' ? 'students' : 'assets'));
+  }
+  if (state.role === 'admin' && entity === 'cards' && state.capabilities?.includes('card-lifecycle')) {
+    extra.push(element('h2',t('replaceCard')),form([input('oldUid','oldUid',row?.id ?? ''),input('newUid','newUid')],'replaceCard',async data => {
+      await api.request('registry/cards/replace',Object.fromEntries(data));
+      selectedRow = undefined; await refresh(api,true); render(); status('saved');
+    }));
+  }
+  return panel(tabs,element('h2',t(entity)),edit,...extra,table(['id','name','operation','edit'],rows));
+}
+function importView(kind) {
+  const file = element('input');
+  file.name = 'workbook';
+  file.type = 'file';
+  file.accept = '.xlsx';
+  file.required = true;
+  const parts = [
+    element('h2',t(kind === 'students' ? 'studentImport' : 'assetImport')),
+    button('downloadTemplate',() => download(template(kind),kind+'-template.xlsx',xlsxType),'secondary'),
+    form([labelled('spreadsheetFile',file)],'previewImport',async data => {
+      const bytes = new Uint8Array(await data.get('workbook').arrayBuffer());
+      const rows = importWorkbook(bytes,kind);
+      const preview = await api.request('registry/import/preview',{entity:kind,rows});
+      importPreview = {entity:kind,rows,preview};
+      render();
+    }),
+  ];
+  if (importPreview?.entity === kind) {
+    const {preview,rows} = importPreview;
+    parts.push(element('p',t('rowsValidated')+' · '+preview.rows.length+' / '+rows.length));
+    if (preview.issues.length) parts.push(table(['importRow','problem'],preview.issues.map(row => [row.row,t(row.code)])));
+    if (preview.rows.length) parts.push(table(['id','name','uid'],preview.rows.map(({row,card}) =>
+      [row.id,row.name,row.uid ?? card?.id ?? '—'])));
+    if (preview.valid) parts.push(button('commitImport',async () => {
+      await api.request('registry/import/commit',{entity:kind,rows,revision:preview.revision});
+      importPreview = undefined; await refresh(api,true); render(); status('saved');
+    }));
+  }
+  return panel(...parts);
 }
 function historyView() {
-  return panel(
+  const choices = [['',t('allHistory')],
+    ...options('people').map(([id,label]) => ['personId:'+id,label+' · '+id]),
+    ...options('items').map(([id,label]) => ['itemId:'+id,label+' · '+id])];
+  const scope = select('scope','historyScope',choices,historyScope);
+  scope.querySelector('select').required = false;
+  const lookup = form([scope],'filter',async data => {
+    historyScope = data.get('scope'); historyOffset = 0; await updateView();
+  });
+  const scans = historyScope ? (history?.history ?? []).flatMap(round => round.records.map(row => [
+    t(round.kind), displayName('people',row.personId),displayName('items',row.itemId),prettyDate(row.at),
+  ])) : [];
+  const args = [
+    lookup,
     table(['kind','action','teacher','count','closedAt'],(history?.history ?? []).slice().reverse().map(row => [
-      t(row.kind), row.action ? t(row.action) : '—',displayName('people',row.teacherId),row.records.length,prettyDate(row.closedAt),
+      t(row.kind), row.action ? t(row.action) : '—',displayName('people',row.teacherId),row.recordCount ?? row.records.length,prettyDate(row.closedAt),
     ])),
+    ...(historyScope ? [table(['kind','name','items','checkIn'],scans)] : []),
+    ...(history?.nextOffset != null ? [button('nextHistory',async () => {
+      historyOffset = history.nextOffset; await updateView();
+    },'secondary')] : []),
     element('h2',t('outstanding')),table(['items','borrower','checkIn'],(history?.loans ?? []).map(row => [
       displayName('items',row.itemId),displayName('people',row.personId),prettyDate(row.at),
-    ])));
+    ]))];
+  return panel(...args);
 }
 function reportView() {
   const filters = form([input('year','year',filter.year ?? '', 'number',true),
@@ -289,7 +402,17 @@ function reportView() {
       prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : (row.durationSeconds / 60).toFixed(1)]),
     ...round.absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—']),
   ]);
-  return panel(filters,table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],rows),
+  const exportRows = [[...['type','subject','occurrence','name','role','checkIn','checkOut','minutes'].map(t)],
+    ...rows.map(row => [t('attendance'),...row]),
+    ...(report?.unmatchedExits ?? []).map(row => [t('unmatched'),displayName('subjects',row.subjectId),row.occurrence,
+      displayName('people',row.personId),'—','—',prettyDate(row.at),'—']),
+    ...(report?.activityHours ?? []).map(row => [t('hours'),'—','—',displayName('people',row.personId),
+      '—','—','—',row.hours.toFixed(2)]),
+  ];
+  const exports = element('div',undefined,'actions');
+  exports.append(button('exportXlsx',() => download(workbook(exportRows),'campus-rfid-report.xlsx',xlsxType),'secondary'),
+    button('exportPdf',async () => download(await reportPdf(t('reports'),exportRows),'campus-rfid-report.pdf','application/pdf'),'secondary'));
+  return panel(filters,exports,table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],rows),
     element('h2',t('unmatched')),table(['subject','occurrence','name','checkOut'],(report?.unmatchedExits ?? []).map(row => [
       displayName('subjects',row.subjectId),row.occurrence,displayName('people',row.personId),prettyDate(row.at),
     ])),
@@ -309,7 +432,9 @@ function home() {
   if (!api) return panel(element('p',t('connectFirst')),button('connect',() => navigate('connection')));
   const tiles = element('div',undefined,'tiles');
   for (const key of ['attendance','loans','inventory','backup']) tiles.append(button(key,() => navigate(key),'tile'));
-  return panel(element('h2',state.device.hostname),element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),tiles);
+  const alerts = button('outstanding',() => navigate('history'),'secondary');
+  alerts.textContent = t('outstanding')+' · '+(state.outstandingLoans ?? 0);
+  return panel(element('h2',state.device.hostname),alerts,element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),tiles);
 }
 function render() {
   document.documentElement.lang = language;
