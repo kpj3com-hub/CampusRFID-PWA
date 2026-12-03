@@ -5,7 +5,9 @@
   "lang": "th",
   "start_url": "./",
   "scope": "./",
+  "display_override": ["fullscreen", "standalone"],
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#f4effc",
   "theme_color": "#e8ddfb",
   "icons": [

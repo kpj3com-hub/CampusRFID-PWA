@@ -1,5 +1,5 @@
 import {HttpTransport} from './transport.js';
-import {parseProfile,verifyProfile,isVerifiedOperator,readRememberedOperator,rememberOperator} from './profile.js';
+import {parseProfile,verifyProfile,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
 import {copy} from './i18n.js';
@@ -7,24 +7,42 @@ import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
 
 const pages = ['home','history','reports','connection'];
 const modules = ['attendance','loans','inventory','registry'];
+const mainRoutes = new Set([...pages.slice(1),...modules]);
+const subRoutes = new Set(['setup','backup']);
+const routeKey = 'campusNavigation';
+const routeEntry = historyState => {
+  const entry = historyState?.[routeKey];
+  if ((entry?.route === 'exit' && entry.depth === 0) ||
+      (entry?.route === 'home' && entry.depth === 1) ||
+      (mainRoutes.has(entry?.route) && entry.depth === 2) ||
+      (subRoutes.has(entry?.route) && (entry.depth === 2 || entry.depth === 3))) return entry;
+};
+const browserHistory = window.history;
+let currentRoute = routeEntry(browserHistory.state) ?? {route:'home',depth:1};
+let historyArmed = Boolean(routeEntry(browserHistory.state));
+let traversal;
+let leaving = false;
+let leaveTimer;
+let exitDialog;
+const editedForms = new WeakSet();
 const actionIcons = {
   scanQr:'qr', setupScan:'qr', connect:'esp32', setupStart:'wifi', backup:'backup',
   enrolScanCard:'rfid', enrolScanTag:'rfid', confirm:'confirm', saveLoan:'confirm',
   exportXlsx:'xlsx', downloadTemplate:'xlsx', exportPdf:'pdf',
 };
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
-let page = 'home';
+let page = currentRoute.route === 'exit' ? 'home' : currentRoute.route;
 let setupPlatform = detectPlatform(navigator);
 let setupProfile;
 let setupProof;
+let setupVerification;
 let api;
-let authenticatedProfile;
 const savedProfileKey = 'campus-remembered-operator';
 const legacyProfileKey = 'campus-encrypted-profile';
 let pendingReconnect;
-let reconnectFailed = false;
 let state;
 let reachable = false;
+let rfidObserved = false;
 let catalog;
 let catalogLoading;
 const catalogPages = new Set(['attendance','loans','inventory','registry','history','reports']);
@@ -40,6 +58,11 @@ let importPreview;
 const xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const screen = document.querySelector('#screen');
 const flash = document.querySelector('#flash');
+const installedMode = window.matchMedia('(display-mode: fullscreen), (display-mode: standalone)');
+let installPrompt;
+let installing = false;
+let installedInTab = false;
+let showInstallHelp = false;
 const t = key => copy[key]?.[language === 'en' ? 1 : 0] ?? String(key);
 const empty = () => element('p',t('noRows'),'muted');
 const rowName = row => language === 'en' ? row?.nameEn ?? row?.name : row?.name;
@@ -65,16 +88,47 @@ function status(message, error = false) {
 }
 let foregroundRequests = 0;
 let profileSwitching = false;
-async function act(run) {
-  if (profileSwitching) return;
-  if (pendingReconnect) {
-    pendingReconnect.close();
-    pendingReconnect = undefined;
-  }
-  foregroundRequests++;
-  try { await run(); } catch (err) { status(err.message,true); }
-  finally { foregroundRequests--; }
+let backgroundRequest;
+const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+
+async function runBackground(run) {
+  const controller = new AbortController();
+  const work = {controller,done:run(controller.signal)};
+  backgroundRequest = work;
+  try { await work.done; }
+  finally { if (backgroundRequest === work) backgroundRequest = undefined; }
 }
+
+async function act(run) {
+  if (leaving || foregroundRequests || profileSwitching) return;
+  foregroundRequests++;
+  let failure;
+  updateLeaveDialog();
+  try {
+    const reconnect = pendingReconnect;
+    if (reconnect) {
+      pendingReconnect = undefined;
+      reconnect.client.close();
+      await reconnect.done.catch(() => {});
+    }
+    const background = backgroundRequest;
+    if (background) {
+      const settled = background.done.catch(() => {});
+      // Let a nearly finished read release its HTTPS connection before canceling it.
+      await Promise.race([settled,delay(80)]);
+      if (backgroundRequest === background) background.controller.abort();
+      await settled;
+    }
+    await run();
+  } catch (err) {
+    failure = err.message;
+    status(failure,true);
+  } finally {
+    foregroundRequests--;
+    updateLeaveDialog(failure);
+  }
+}
+
 function uiIcon(name, css = 'button-icon') {
   const icon = element('img',undefined,css);
   icon.src = './ui-'+name+'.png';
@@ -130,10 +184,16 @@ function form(fields, caption, submit) {
   const submitButton = element('button',t(caption));
   submitButton.type = 'submit';
   out.append(grid,submitButton);
+  for (const event of ['input','change']) out.addEventListener(event,() => editedForms.add(out));
   out.addEventListener('submit', async event => {
     event.preventDefault();
     submitButton.disabled = true;
-    try { await act(() => submit(new FormData(out))); }
+    try {
+      await act(async () => {
+        await submit(new FormData(out));
+        editedForms.delete(out);
+      });
+    }
     finally { submitButton.disabled = false; }
   });
   return out;
@@ -169,20 +229,21 @@ function table(headers, rows) {
   return holder;
 }
 
-async function refresh(client = api, reloadCatalog = false) {
-  const current = await client.request('status');
-  const records = reloadCatalog ? await client.request('catalog') : catalog;
-  if (client === api) { state = current; catalog = records; }
+async function refresh(client = api, reloadCatalog = false, signal) {
+  const current = await client.request('status',undefined,signal);
+  if (signal?.aborted || client !== api) return;
+  const records = reloadCatalog ? await client.request('catalog',undefined,signal) : catalog;
+  if (!signal?.aborted && client === api) { state = current; catalog = records; }
 }
 
-async function loadReport(client,filters) {
+async function loadReport(client,filters,signal) {
   const merged = {attendance:[],unmatchedExits:[],activityHours:[]};
   const rounds = new Map();
   const query = new URLSearchParams(filters);
   let revision, offset = 0;
   for (;;) {
     query.set('offset',String(offset));
-    const slice = await client.request('report?'+query);
+    const slice = await client.request('report?'+query,undefined,signal);
     if (revision !== undefined && slice.revision !== revision) throw new Error('REPORT_CHANGED');
     revision = slice.revision;
     for (const row of slice.attendance) {
@@ -201,7 +262,7 @@ async function loadReport(client,filters) {
   return merged;
 }
 let viewRequest = 0;
-async function updateView() {
+async function updateView(signal) {
   const client = api;
   const requestedPage = page;
   const request = ++viewRequest;
@@ -211,26 +272,173 @@ async function updateView() {
       const [key,value] = historyScope.split(':');
       query.set(key,value);
     }
-    const rows = await client.request('history?'+query);
-    if (client !== api || requestedPage !== page || request !== viewRequest) return;
+    const rows = await client.request('history?'+query,undefined,signal);
+    if (signal?.aborted || client !== api || requestedPage !== page || request !== viewRequest) return;
     history = rows;
   }
   if (requestedPage === 'reports') {
-    const rows = await loadReport(client,filter);
-    if (client !== api || requestedPage !== page || request !== viewRequest) return;
+    const rows = await loadReport(client,filter,signal);
+    if (signal?.aborted || client !== api || requestedPage !== page || request !== viewRequest) return;
     report = rows;
   }
   render();
 }
+function armHistory() {
+  if (historyArmed) return;
+  browserHistory.replaceState({[routeKey]:{route:'exit',depth:0}},'');
+  browserHistory.pushState({[routeKey]:currentRoute},'');
+  historyArmed = true;
+}
+
+function hasDraft() {
+  return Boolean((page === 'registry' && importPreview) ||
+    [...screen.querySelectorAll('form')].some(form => editedForms.has(form)));
+}
+
+function traverse(depth, done) {
+  const entry = routeEntry(browserHistory.state);
+  if (!entry) return;
+  if (entry.depth === depth) { done?.(); return; }
+  const pending = {depth,done};
+  traversal = pending;
+  setTimeout(() => {
+    if (traversal === pending) traversal = undefined;
+  },750);
+  browserHistory.go(depth - entry.depth);
+}
+
+function writeRoute(entry) {
+  browserHistory.pushState({[routeKey]:entry},'');
+  currentRoute = entry;
+}
+
+function updateLeaveDialog(failure) {
+  if (!exitDialog?.open) return;
+  exitDialog.querySelector('[data-leave-active]').hidden = !(state?.session || capture);
+  exitDialog.querySelector('[data-leave-draft]').hidden = !hasDraft();
+  exitDialog.querySelector('[data-leave-confirm]').disabled = Boolean(foregroundRequests);
+  const feedback = exitDialog.querySelector('[data-leave-feedback]');
+  if (foregroundRequests) feedback.textContent = t('leaveBusy');
+  else if (failure) feedback.textContent = t(
+    ['CONNECTION_FAILED','CAPTURE_UNCERTAIN'].includes(failure) ? 'leaveUncertain' : failure,
+  );
+  else feedback.textContent = '';
+  feedback.hidden = !feedback.textContent;
+}
+
+function showLeaveDialog(confirmAction, exit) {
+  if (exitDialog?.open) return;
+  const dialog = element('dialog',undefined,'leave-dialog');
+  const heading = element('h2',t(exit ? 'exitApp' : 'leavePage'));
+  heading.id = 'leave-dialog-title';
+  dialog.setAttribute('aria-labelledby',heading.id);
+  const actions = element('div',undefined,'actions');
+  const stay = element('button',t('keepUsing'),'secondary');
+  const leave = element('button',t(exit ? 'exitButton' : 'leaveButton'));
+  leave.dataset.leaveConfirm = '';
+  stay.type = leave.type = 'button';
+  stay.autofocus = true;
+  stay.addEventListener('click',() => dialog.close());
+  leave.addEventListener('click',() => {
+    if (foregroundRequests) return;
+    dialog.close();
+    confirmAction();
+  });
+  dialog.addEventListener('close',() => {
+    if (exitDialog === dialog) exitDialog = undefined;
+    dialog.remove();
+  });
+  actions.append(stay,leave);
+  const active = element('p',t('leaveActive'));
+  active.dataset.leaveActive = '';
+  const draft = element('p',t('leaveDraft'));
+  draft.dataset.leaveDraft = '';
+  const feedback = element('p');
+  feedback.dataset.leaveFeedback = '';
+  feedback.setAttribute('role','status');
+  feedback.hidden = true;
+  dialog.append(heading,active,draft,feedback,actions);
+  document.body.append(dialog);
+  exitDialog = dialog;
+  dialog.showModal();
+  updateLeaveDialog();
+}
+
+function leaveApp() {
+  if (foregroundRequests) return;
+  leaving = true;
+  leaveTimer = setTimeout(() => {
+    leaving = false;
+    if (routeEntry(browserHistory.state)?.route !== 'exit') return;
+    traverse(1,() => status('exitWindow'));
+  },900);
+  traverse(0,() => browserHistory.back());
+}
+
+function onBackOrForward(event) {
+  const entry = routeEntry(event.state);
+  if (!entry) return;
+  if (traversal?.depth === entry.depth) {
+    const {done} = traversal;
+    traversal = undefined;
+    done?.();
+    return;
+  }
+  if (traversal) return;
+  if (leaving) return;
+  if (entry.depth === currentRoute.depth && entry.route === currentRoute.route) return;
+  const dialog = document.querySelector('dialog[open]');
+  if (dialog || foregroundRequests || entry.route === 'exit' || hasDraft()) {
+    const restoreDepth = currentRoute.depth;
+    traverse(restoreDepth,() => {
+      if (dialog) dialog.close();
+      else if (entry.route === 'exit') showLeaveDialog(leaveApp,true);
+      else if (hasDraft()) showLeaveDialog(() => {
+        traverse(entry.depth,() => applyHistoryRoute(entry));
+      },false);
+    });
+    return;
+  }
+  applyHistoryRoute(entry);
+}
+
+function applyHistoryRoute(entry, cancelLocalCapture = false) {
+  importPreview = undefined;
+  currentRoute = entry;
+  void act(() => showRoute(entry.route,cancelLocalCapture));
+}
+
 async function navigate(next) {
-  if (next !== 'registry') void cancelCapture();
-  if (page === 'setup' && next !== 'setup') setupProfile = setupProof = undefined;
+  if (traversal || next === page) return;
+  armHistory();
+  const depth = next === 'home' ? 1 : subRoutes.has(next) ? Math.min(currentRoute.depth + 1,3) : 2;
+  const entry = {route:next,depth};
+  if (next === 'home') {
+    traverse(1,() => applyHistoryRoute(entry,true));
+    return;
+  }
+  if (depth <= currentRoute.depth) {
+    // Push from the parent so the browser discards forward entries from the old branch.
+    traverse(depth - 1,() => {
+      writeRoute(entry);
+      applyHistoryRoute(entry,true);
+    });
+    return;
+  }
+  writeRoute(entry);
+  await showRoute(next,true);
+}
+
+async function showRoute(next, cancelLocalCapture = false) {
+  const cancellation = cancelLocalCapture && capture && next !== 'registry' ? cancelCapture() : undefined;
+  if (page === 'setup' && next !== 'setup') setupProfile = setupProof = setupVerification = undefined;
   flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
   render();
   window.scrollTo(0,0);
   screen.focus({preventScroll:true});
+  if (cancellation) await cancellation;
   if (api && catalogPages.has(page)) await showPageData();
 }
 async function showPageData() {
@@ -252,51 +460,69 @@ async function showPageData() {
 }
 function pollingPaused() {
   const editing = document.activeElement;
-  return foregroundRequests || capture || document.hidden ||
+  return foregroundRequests || capture || document.hidden || hasDraft() ||
     (screen.contains(editing) && editing.matches('input, select, textarea') &&
       (['registry','connection','setup'].includes(page) || (editing.name === 'uid' && editing.value !== '')));
 }
-async function watch(client, signal) {
+async function watch(client, connectionSignal) {
   let cursor = 0;
-  while (!signal.aborted && client === api) {
-    if (pollingPaused()) {
-      await new Promise(resolve => setTimeout(resolve,500));
-      continue;
-    }
-    try {
-      const feed = await client.request('events?after=' + cursor + '&snapshot=1', undefined, signal);
-      if (signal.aborted || client !== api) return;
-      if (pollingPaused()) continue;
-      cursor = feed.cursor;
-      const recovering = !reachable;
-      if (recovering) { reachable = true; if (page === 'home') render(); }
-      if (!feed.events.length && !feed.reset) {
-        if (recovering) await refresh(client);
-        await new Promise(resolve => setTimeout(resolve,state?.session ? 300 : 1800));
-        continue;
-      }
-      const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
-      const wasActive = state?.session;
-      if (feed.snapshot) {
-        state = feed.snapshot;
-        if (changed && catalog) {
-          const records = await client.request('catalog');
-          if (client === api) catalog = records;
+  let initialized = false;
+  while (!connectionSignal.aborted && client === api) {
+    await delay(!reachable ? 3000 : state?.session ? 300 : 2000);
+    if (connectionSignal.aborted || client !== api) return;
+    if (pollingPaused()) continue;
+    await runBackground(async signal => {
+      const stale = () => signal.aborted || connectionSignal.aborted || client !== api || pollingPaused();
+      try {
+        const feed = await client.request('events?after=' + cursor + '&snapshot=1',undefined,signal);
+        if (stale()) return;
+        const recovering = !reachable;
+        if (!feed.events.length && !feed.reset) {
+          if (recovering) {
+            await refresh(client,false,signal);
+            if (stale()) return;
+            reachable = true;
+            if (page === 'home') render();
+          }
+          cursor = feed.cursor;
+          initialized = true;
+          return;
         }
-      } else await refresh(client,changed && Boolean(catalog));
-      if (signal.aborted || client !== api) return;
-      const rejection = feed.events.at(-1);
-      if (wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
-      if (wasActive && !state.session && feed.events.some(event => event.type === 'session.closed')) status('saved');
-      if (['reports','history'].includes(page) && !feed.reset &&
-          !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) continue;
-      if (['home','connection','backup','history','reports'].includes(page) ||
-          (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView();
-    } catch {
-      if (signal.aborted || client !== api) return;
-      if (reachable) { reachable = false; if (page === 'home') render(); }
-      await new Promise(resolve => setTimeout(resolve,3000));
-    }
+        const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
+        const wasActive = state?.session;
+        if (feed.snapshot) {
+          if (changed && catalog) {
+            const records = await client.request('catalog',undefined,signal);
+            if (stale()) return;
+            catalog = records;
+          }
+          state = feed.snapshot;
+        } else {
+          await refresh(client,changed && Boolean(catalog),signal);
+          if (stale()) return;
+        }
+        reachable = true;
+        if (initialized && feed.events.some(event => event.type === 'scan.accepted')) rfidObserved = true;
+        const rejection = feed.events.at(-1);
+        if (initialized && wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
+        if (wasActive && !state.session && feed.events.some(event => event.type === 'session.closed')) status('saved');
+        if (['reports','history'].includes(page) && !feed.reset &&
+            !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) {
+          cursor = feed.cursor;
+          initialized = true;
+          return;
+        }
+        if (['home','connection','backup','history','reports'].includes(page) ||
+            (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView(signal);
+        if (!stale()) {
+          cursor = feed.cursor;
+          initialized = true;
+        }
+      } catch {
+        if (stale()) return;
+        if (reachable) { reachable = false; if (page === 'home') render(); }
+      }
+    });
   }
 }
 function setupLink() {
@@ -314,77 +540,73 @@ async function useProfile(raw) {
 function savedOperator() {
   return readRememberedOperator(localStorage.getItem(savedProfileKey));
 }
-async function activateConnection(client, current, profile) {
+async function activateConnection(client, current, restoreRoute = false) {
   eventLoop?.abort();
   api?.close();
   catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
   filter = {};
   historyScope = '';
   historyOffset = 0;
-  authenticatedProfile = profile;
   api = client;
   state = current;
   reachable = true;
-  reconnectFailed = false;
+  rfidObserved = false;
   eventLoop = new AbortController();
-  await navigate('home');
+  if (restoreRoute) await act(() => showRoute(page));
+  else if (page === 'home') render();
+  else await navigate('home');
   if (api === client) {
     status('connected');
     void watch(client,eventLoop.signal);
   }
 }
-async function connectProfile(profile, remember = false) {
+async function connectProfile(profile) {
   if (foregroundRequests !== 1 || state?.session || capture) throw new Error('PROFILE_ACTIVE');
   if (!profile) throw new Error('INVALID_PROFILE');
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
   profileSwitching = true;
+  if (!api && page === 'home') render();
   try {
     if (api) {
       const latest = await api.request('status');
       if (latest.session || capture) throw new Error('PROFILE_ACTIVE');
     }
-    const current = await candidate.request('status');
+    const current = navigator.onLine && profile === setupProfile && setupVerification && performance.now() - setupVerification.at < 5000
+      ? setupVerification.current : await candidate.request('status');
     verifyProfile(profile,current);
-    if (remember) localStorage.setItem(savedProfileKey,rememberOperator(profile,current));
-    await activateConnection(candidate,current,profile);
+    if (profile.role === 'operator') localStorage.setItem(savedProfileKey,rememberOperator(profile,current));
+    await activateConnection(candidate,current);
   } catch (error) {
     candidate.close();
     throw error;
   } finally {
     profileSwitching = false;
+    if (!api && page === 'home') render();
   }
 }
 
 async function reconnectOnLaunch() {
   const profile = savedOperator();
-  if (!profile?.auto) return;
-  const candidate = new HttpTransport(profile.endpoint,profile.credential);
-  pendingReconnect = candidate;
+  if (!profile?.auto || pendingReconnect || api || foregroundRequests) return;
+  const client = new HttpTransport(profile.endpoint,profile.credential);
+  const attempt = {client,done:client.request('status')};
+  pendingReconnect = attempt;
   render();
   try {
-    const current = await candidate.request('status');
-    if (pendingReconnect !== candidate) return;
+    const current = await attempt.done;
+    if (pendingReconnect !== attempt) return;
     verifyProfile(profile,current);
     pendingReconnect = undefined;
-    await activateConnection(candidate,current,profile);
+    await activateConnection(client,current,true);
   } catch (error) {
-    if (pendingReconnect !== candidate) return;
+    if (pendingReconnect !== attempt) return;
     pendingReconnect = undefined;
-    candidate.close();
-    reconnectFailed = true;
+    client.close();
     render();
     status(error.message,true);
   }
 }
 
-function rememberCheckbox() {
-  const checkbox = element('input');
-  checkbox.name = 'rememberOperator';
-  checkbox.type = 'checkbox';
-  const label = labelled('profileRemember',checkbox);
-  label.classList.add('remember-checkbox');
-  return label;
-}
 async function explainSetupConnectionFailure(endpoint) {
   const probe = new HttpTransport(endpoint);
   try {
@@ -401,11 +623,16 @@ async function explainSetupConnectionFailure(endpoint) {
 async function checkSetupProfile(profile) {
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
   setupProof = 'checking';
+  setupVerification = undefined;
   flash.hidden = true;
   render();
   try {
-    verifyProfile(profile,await candidate.request('status'));
-    if (profile === setupProfile) setupProof = 'verified';
+    const current = await candidate.request('status');
+    verifyProfile(profile,current);
+    if (profile === setupProfile) {
+      setupVerification = {current,at:performance.now()};
+      setupProof = 'verified';
+    }
   } catch (error) {
     const code = error.message === 'CONNECTION_FAILED'
       ? navigator.onLine ? await explainSetupConnectionFailure(profile.endpoint) : 'WIFI_UNAVAILABLE'
@@ -513,34 +740,26 @@ function firstSetup() {
     const token = input('token','credential',profile.credential,'password');
     for (const field of [endpoint,token]) field.querySelector('input').readOnly = true;
     advanced.append(endpoint,token);
-    const fields = profile.role === 'operator' ? [rememberCheckbox(),element('p',t('profileRememberHint'),'muted')] : [];
     body.append(panel(element('h2',t('setupStepConnect')),
       element('p',t(profile.role === 'admin' ? 'roleAdmin' : 'roleTeacher'),'role-badge'),
-      form(fields,'connect',async data => connectProfile(profile,data.has('rememberOperator')))));
+      ...(profile.role === 'operator' ? [element('p',t('profileRememberHint'),'muted')] : []),
+      form([],'connect',() => connectProfile(profile))));
   }
   actions.append(button('settings',() => navigate('connection'),'secondary'));
   return body;
 }
 function savedProfileControls() {
   const saved = savedOperator();
-  const operator = isVerifiedOperator(authenticatedProfile,state) ? authenticatedProfile : null;
-  const armed = saved?.auto && saved.endpoint === operator?.endpoint && saved.credential === operator?.credential;
-  if (!saved && !operator) return document.createDocumentFragment();
+  if (!saved) return document.createDocumentFragment();
   return panel(
-    ...(operator && !armed ? [element('p',t('profileRememberHint'),'muted'),
-      button('profileRemember',() => {
-        localStorage.setItem(savedProfileKey,rememberOperator(operator,state));
-        render();
-        status('profileRemembered');
-      },'secondary')] : []),
-    ...(saved ? [
-      ...(!armed ? [button('profileReconnect',() => connectProfile(saved,true))] : []),
-      button('profileForget',() => {
-        localStorage.removeItem(savedProfileKey);
-        render();
-        status('profileForgotten');
-      },'secondary'),
-    ] : []),
+    ...(!api || state.role !== 'operator' || api.endpoint !== saved.endpoint || api.credential !== saved.credential
+      ? [button('profileReconnect',() => connectProfile(saved))]
+      : []),
+    button('profileForget',() => {
+      localStorage.removeItem(savedProfileKey);
+      render();
+      status('profileForgotten');
+    },'secondary'),
   );
 }
 
@@ -558,11 +777,51 @@ function connectionAdvanced(...content) {
 function profileControls() {
   return panel(element('p',t('profileHint'),'muted'),profileInputs(useProfile,'scanQr'));
 }
+function updateInstallControl(control = document.querySelector('#pwa-install')) {
+  if (!control) return;
+  control.hidden = installedInTab || installedMode.matches || navigator.standalone === true;
+  const [trigger,help] = control.children;
+  trigger.disabled = installing;
+  trigger.setAttribute('aria-expanded',String(showInstallHelp));
+  help.hidden = !showInstallHelp;
+}
+function installationControls() {
+  const control = element('div',undefined,'install-control');
+  control.id = 'pwa-install';
+  const platform = detectPlatform(navigator);
+  const helpKey = {android:'installAndroid',ios:'installApple',ipados:'installApple',windows:'installWindows'}[platform];
+  const help = element('p',t(helpKey ?? 'installOther'),'muted');
+  help.id = 'pwa-install-help';
+  const trigger = element('button',t('installCampus'),'secondary');
+  trigger.type = 'button';
+  trigger.setAttribute('aria-controls',help.id);
+  trigger.addEventListener('click',async () => {
+    const prompt = installPrompt;
+    if (!prompt) {
+      showInstallHelp = !showInstallHelp;
+      updateInstallControl();
+      return;
+    }
+    installPrompt = undefined;
+    installing = true;
+    showInstallHelp = false;
+    updateInstallControl();
+    try { await prompt.prompt(); }
+    catch { showInstallHelp = true; }
+    finally {
+      installing = false;
+      updateInstallControl();
+    }
+  });
+  control.append(trigger,help);
+  updateInstallControl(control);
+  return control;
+}
 function connection() {
   const setup = () => button('setupStart',() => navigate('setup'),'secondary');
   if (api) return panel(
     element('h2',t('connected')),
-    setup(),profileControls(),savedProfileControls(),
+    setup(),installationControls(),profileControls(),savedProfileControls(),
     ...(state.role === 'admin' && state.capabilities?.includes('wifi-recovery') ? [button('wifiRecovery',async () => {
       await api.request('provision/recover',{}); status('wifiRecoveryHint');
     },'secondary')] : []),
@@ -589,12 +848,12 @@ function connection() {
         localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
       }
       await cancelCapture();
-      eventLoop?.abort(); api.close(); authenticatedProfile = undefined; catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
+      eventLoop?.abort(); api.close(); catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
-      reconnectFailed = false; flash.hidden = true; render();
+      flash.hidden = true; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
-  return panel(setup(),profileControls(),savedProfileControls(),setupLink(),
+  return panel(setup(),installationControls(),profileControls(),savedProfileControls(),setupLink(),
     connectionAdvanced(element('p',t('hint'),'muted'),form([
       input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
     ],'connect',async data => {
@@ -602,8 +861,7 @@ function connection() {
       try {
         const current = await candidate.request('status');
         if (!['admin','operator'].includes(current.role)) throw new Error('PROFILE_MISMATCH');
-        const profile = {endpoint:candidate.endpoint,credential:data.get('credential'),role:current.role};
-        await activateConnection(candidate,current,isVerifiedOperator(profile,current) ? profile : undefined);
+        await activateConnection(candidate,current);
       } catch (error) {
         candidate.close();
         throw error;
@@ -665,21 +923,26 @@ async function cancelCapture(current = capture) {
 }
 async function waitForCapture(current) {
   while (capture === current && current.state.phase === 'waiting') {
-    await new Promise(resolve => setTimeout(resolve,650));
+    await delay(650);
     if (capture !== current) return;
-    try {
-      const next = await current.client.request('rfid/capture/status',{key:current.key});
-      if (capture !== current) return;
-      const changed = next.phase !== current.state.phase;
-      current.state = next;
-      if (changed) render();
-    } catch (error) {
-      if (capture !== current) return;
-      if (error.message === 'CAPTURE_NOT_FOUND') {
-        capture = undefined; render(); status('captureExpired'); return;
+    if (foregroundRequests || document.hidden) continue;
+    let failed = false;
+    await runBackground(async signal => {
+      try {
+        const next = await current.client.request('rfid/capture/status',{key:current.key},signal);
+        if (signal.aborted || capture !== current || foregroundRequests) return;
+        const changed = next.phase !== current.state.phase;
+        current.state = next;
+        if (changed) render();
+      } catch (error) {
+        if (signal.aborted || capture !== current || foregroundRequests) return;
+        if (error.message === 'CAPTURE_NOT_FOUND') {
+          capture = undefined; render(); status('captureExpired'); return;
+        }
+        failed = true;
       }
-      await new Promise(resolve => setTimeout(resolve,2000));
-    }
+    });
+    if (failed) await delay(2000);
   }
 }
 async function confirmCapture(current) {
@@ -712,7 +975,7 @@ function enrolment(target, row) {
       const state = await client.request('rfid/capture/start',{key,entity:target,record});
       const current = {client,key,state,label:target === 'cards' ? displayName('people',record.personId) : record.name};
       if (api !== client || page !== 'registry' || entity !== target) {
-        void cancelCapture(current); return;
+        await cancelCapture(current); return;
       }
       capture = current; render(); void waitForCapture(current);
     }));
@@ -729,8 +992,8 @@ function registry() {
   const enabled = state.role === 'admin' ? ['people','cards','subjects','items','categories'] : ['subjects'];
   if (!enabled.includes(entity)) entity = 'subjects';
   const tabs = element('div',undefined,'actions');
-  for (const type of enabled) tabs.append(button(type,() => {
-    if (entity !== type) void cancelCapture();
+  for (const type of enabled) tabs.append(button(type,async () => {
+    if (entity !== type) await cancelCapture();
     entity = type; selectedRow = undefined; importPreview = undefined; render();
   },entity === type ? '' : 'secondary'));
   const row = selectedRow;
@@ -879,46 +1142,64 @@ function decoratedButton(key, label, run, style, iconStyle) {
   out.replaceChildren(icon,element('span',t(label)));
   return out;
 }
-function stat(value, key, tone) {
-  const card = element('div',undefined,'status-card '+tone);
-  card.append(element('strong',String(value)),element('span',t(key)));
-  return card;
+function stat(value, key) {
+  const metric = element('div',undefined,'summary-metric');
+  metric.append(element('strong',String(value)),element('span',t(key)));
+  return metric;
 }
+
+function deviceHealth() {
+  const list = element('ul',undefined,'device-health');
+  const add = (name,value,tone = 'unknown') => {
+    const item = element('li',undefined,'health-line');
+    const dot = element('span',undefined,'health-dot '+tone);
+    dot.setAttribute('aria-hidden','true');
+    item.append(dot,element('strong',t(name)),element('span',t(value),'health-value'));
+    list.append(item);
+  };
+
+  const connecting = pendingReconnect || (profileSwitching && !api);
+  add('healthDevice',connecting ? 'reconnecting' : reachable ? 'connected' : 'offlineDevice',
+    connecting ? 'waiting' : reachable ? 'ready' : 'problem');
+
+  const device = reachable ? state?.device : undefined;
+  if (device?.provisioning === 'softap') add('healthNetwork','healthWifiSetup','waiting');
+  else if (device?.online === true) add('healthNetwork','connected','ready');
+  else if (device?.online === false) add('healthNetwork','offlineDevice','problem');
+  else add('healthNetwork','healthUnknown');
+
+  if (reachable && (capture || state?.session)) add('healthReader','healthSession','waiting');
+  else if (reachable && rfidObserved) add('healthReader','healthScanObserved','ready');
+  else add('healthReader','healthUnknown');
+
+  const sync = reachable ? state?.sync : undefined;
+  const backupName = state?.simulator ? 'backup' : 'healthSheets';
+  if (sync?.pending > 0) add(backupName,'pending','waiting');
+  else if (sync?.pending === 0 && sync.acknowledged > 0) add(backupName,'healthBackupAcknowledged','ready');
+  else if (sync?.pending === 0) add(backupName,'healthQueueEmpty');
+  else add(backupName,'healthUnknown');
+  return list;
+}
+
 function home() {
   const controls = element('div',undefined,'actions');
-  const label = pendingReconnect ? 'reconnecting' : !api ? 'offlineDevice' : reachable ? 'connected' : 'reconnecting';
-  controls.append(element('span',t(label),'connection-state'+(reachable ? '' : ' offline')),
-    button(api ? 'deviceConnection' : 'setupStart',() => navigate(api ? 'connection' : 'setup'),'secondary'));
-  if (reconnectFailed && savedOperator()) {
-    controls.append(button('profileReconnect',() => connectProfile(savedOperator(),true),'secondary'));
+  controls.append(button(api ? 'deviceConnection' : 'setupStart',() => navigate(api ? 'connection' : 'setup'),'secondary'));
+  if (!api && !pendingReconnect && !profileSwitching && savedOperator()?.auto) {
+    controls.append(button('profileReconnect',() => connectProfile(savedOperator()),'secondary'));
   }
   const banner = panel(element('h2',t('deviceConnection')),
-    ...(api ? [] : [element('p',t('connectFirst'),'muted')]), controls);
+    ...(api || pendingReconnect ? [] : [element('p',t('connectFirst'),'muted')]), controls);
   banner.classList.add('banner');
   const body = element('div');
   const tiles = element('div',undefined,'tiles');
   for (const key of modules) tiles.append(decoratedButton(key,key,() => navigate(key),'tile '+key,'module-icon'));
-  body.append(banner,tiles);
+  body.append(banner,deviceHealth(),tiles);
   if (!api) return body;
   const counts = element('div',undefined,'summary-grid');
-  counts.append(stat(state.outstandingLoans ?? 0,'outstanding','sky'),
-    stat(state.sync.pending,'pending','peach'),stat(state.sync.acknowledged,'acknowledged','mint'));
-  if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount','sky'));
-  const health = element('div',undefined,'health-grid');
-  const add = (icon,key,value) => {
-    const card = element('div',undefined,'health-card');
-    card.append(uiIcon(icon),element('span',t(key)),element('strong',value));
-    health.append(card);
-  };
-  add('esp32','healthDevice',t(reachable ? 'connected' : 'reconnecting'));
-  add('rfid','healthReader',t(!reachable || !state.capabilities?.includes('rfid-capture')
-    ? 'healthUnknown' : state.session ? 'healthSession' : 'healthSupported'));
-  add('wifi','healthNetwork',t(!reachable || state.device.online === undefined
-    ? 'healthUnknown' : state.device.online ? 'connected' : 'offlineDevice'));
-  add('backup',state.simulator ? 'backup' : 'healthSheets', t(reachable
-    ? state.sync.pending > 0 ? 'pending' : 'healthQueueEmpty' : 'healthUnknown'));
-  body.append(health,panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
-
+  counts.append(stat(state.outstandingLoans ?? 0,'outstanding'),
+    stat(state.sync.pending,'pending'),stat(state.sync.acknowledged,'acknowledged'));
+  if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount'));
+  body.append(panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
   return body;
 }
 function render() {
@@ -950,6 +1231,35 @@ document.querySelector('#language').addEventListener('click',() => {
   if (!flash.hidden) flash.textContent = t(flash.dataset.message);
   render();
 });
+document.addEventListener('visibilitychange',() => {
+  if (document.hidden) backgroundRequest?.controller.abort();
+});
+window.addEventListener('beforeinstallprompt',event => {
+  event.preventDefault();
+  installPrompt = event;
+});
+window.addEventListener('appinstalled',() => {
+  installPrompt = undefined;
+  installedInTab = true;
+  updateInstallControl();
+});
+installedMode.addEventListener?.('change',() => updateInstallControl());
+window.addEventListener('popstate',onBackOrForward);
+window.addEventListener('pageshow',() => {
+  clearTimeout(leaveTimer);
+  leaving = false;
+  if (routeEntry(browserHistory.state)?.route === 'exit') {
+    traverse(1,() => { currentRoute = {route:'home',depth:1}; void showRoute('home'); });
+  }
+});
+window.addEventListener('beforeunload',event => {
+  if (!foregroundRequests && (leaving || !(state?.session || capture || hasDraft()))) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+document.addEventListener('click',event => {
+  if (event.isTrusted) armHistory();
+},{capture:true});
 render();
 void reconnectOnLaunch();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});

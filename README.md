@@ -2,13 +2,17 @@
 
 [Open Campus RFID](https://kpj3com-hub.github.io/CampusRFID-PWA/)
 
-Use Campus RFID in Android Chrome, iOS Safari/Home Screen or Windows Edge/Chrome. Open it once over HTTPS with Internet access and allow the service worker to cache its app shell before relying on offline launch. Install the device's private CA from a trusted administrator and grant local-network access if prompted. Connect using the hostname on the device certificate. A QR or profile file from the administrator supplies the hostname and credential, or enter both manually. Treat QR and profile files as confidential. iOS requires system trust for the CA. A verified Operator can choose to remember access in this browser and reconnect automatically. Administrator access is temporary.
+Use Campus RFID in Android Chrome, iOS Safari/Home Screen or Windows Edge/Chrome. Open it once over HTTPS with Internet access and allow the service worker to cache its app shell before relying on offline launch. Install the device's private CA from a trusted administrator and grant local-network access if prompted. Connect using the hostname on the device certificate. A QR or profile file from the administrator supplies the hostname and credential, or enter both manually. Treat QR and profile files as confidential. iOS requires system trust for the CA. A verified Operator QR connection is saved automatically in this browser for the next launch. Administrator access is temporary.
+
+## Install the app
+
+In **Settings**, choose **Install Campus RFID**. Confirm the browser prompt or follow the instructions shown for your device. Use the Home Screen icon on Android or iOS, or the Windows app shortcut. The installed app requests fullscreen where supported and otherwise opens in a standalone window. Both orientations are supported. If the installed app has its own browser storage, use the existing OPERATOR QR once from the installed app so later launches can reconnect automatically.
 
 ## First-time setup
 
 1. Open **First-time setup** from Home or Settings. Scan the administrator-issued QR with the camera, import a PNG/JPG/WebP image or a `.campus-profile` file, or paste the QR image. The image is decoded on this device.
 2. The PWA checks HTTPS and the role first. If the check succeeds, continue directly to **Connect**. If HTTPS cannot be confirmed, check the device network and local-network permission, then follow the CA instructions when needed. Confirm the CA with the administrator before installing it. The administrator's HTTPS download link is available under **Advanced and troubleshooting**. Return to the same tab and check HTTPS again.
-3. Choose **Connect** after validation. Operators can choose to remember access on this device. Disconnect pauses automatic reconnect. Open Settings to reconnect or forget it. If a previous version saved an encrypted profile, use the existing QR to sign in again. The old profile can be removed in Advanced settings.
+3. Choose **Connect** after validation. A verified Operator connection from a QR or profile file is saved automatically. **Disconnect** pauses automatic reconnect. Open Settings to reconnect or forget the saved connection. If a previous version saved an encrypted profile, use the existing QR to sign in again. The old profile can be removed in Advanced settings.
 
 **HTTP 431** means the device rejected the request headers. Ask the administrator to confirm the device firmware. Browsers sometimes hide preflight or TLS failures from the PWA. If HTTPS responds without credentials but the authenticated request fails, check browser permissions and firmware compatibility.
 
