@@ -91,4 +91,5 @@ export const copy = {
   STORAGE_UNAVAILABLE:["อ่านพื้นที่จัดเก็บไม่ได้","Device storage is unavailable."],
   REPORT_CHANGED:['ข้อมูลรายงานเปลี่ยน กรุณาโหลดอีกครั้ง','Report data changed. Reload the report.'],
   setClock:['ตั้งเวลาจากโทรศัพท์หรือคอมพิวเตอร์','Set time from this device'],
+  reportOccurrence:['รหัสรอบ','Occurrence'],recordStatus:['สถานะ','Status'],
 };

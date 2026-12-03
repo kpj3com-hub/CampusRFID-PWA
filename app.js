@@ -345,7 +345,9 @@ function importView(kind) {
     element('h2',t(kind === 'students' ? 'studentImport' : 'assetImport')),
     button('downloadTemplate',() => download(template(kind),kind+'-template.xlsx',xlsxType),'secondary'),
     form([labelled('spreadsheetFile',file)],'previewImport',async data => {
-      const bytes = new Uint8Array(await data.get('workbook').arrayBuffer());
+      const file = data.get('workbook');
+      if (!file || file.size > 2 * 1024 * 1024) throw new Error('INVALID_WORKBOOK');
+      const bytes = new Uint8Array(await file.arrayBuffer());
       const rows = importWorkbook(bytes,kind);
       const preview = await api.request('registry/import/preview',{entity:kind,rows});
       importPreview = {entity:kind,rows,preview};
@@ -402,7 +404,7 @@ function reportView() {
       prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : (row.durationSeconds / 60).toFixed(1)]),
     ...round.absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—']),
   ]);
-  const exportRows = [[...['type','subject','occurrence','name','role','checkIn','checkOut','minutes'].map(t)],
+  const exportRows = [[...['type','subject','reportOccurrence','name','recordStatus','checkIn','checkOut','minutes'].map(t)],
     ...rows.map(row => [t('attendance'),...row]),
     ...(report?.unmatchedExits ?? []).map(row => [t('unmatched'),displayName('subjects',row.subjectId),row.occurrence,
       displayName('people',row.personId),'—','—',prettyDate(row.at),'—']),

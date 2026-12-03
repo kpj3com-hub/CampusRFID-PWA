@@ -1,4 +1,4 @@
-const cacheName = 'campus-shell-v2';
+const cacheName = 'campus-shell-v3';
 const shell = ['./','./index.html','./styles.css','./app.js','./transport.js','./i18n.js','./files.js','./fflate.js',
   './manifest.webmanifest','./icon.svg','./icon-192.png','./icon-512.png'];
 const allowed = new Set(shell.map(file => new URL(file,self.registration.scope).href));
