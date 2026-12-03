@@ -44,3 +44,43 @@ export async function scanQr(title,cancelLabel){
   if(dialog.open)dialog.close();dialog.remove();
  }
 }
+
+export const qrImageTypes = ['image/png','image/jpeg','image/webp'];
+
+export async function scanQrImage(file) {
+  if (!file || !qrImageTypes.includes(file.type) || !file.size || file.size > 12 * 1024 * 1024) {
+    throw new Error('QR_IMAGE_INVALID');
+  }
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+    const scale = Math.min(1,2048 / Math.max(bitmap.width,bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1,Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1,Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d',{willReadFrequently:true});
+    context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+    const pixels = context.getImageData(0,0,canvas.width,canvas.height);
+    const code = globalThis.jsQR(pixels.data,pixels.width,pixels.height);
+    if (code?.data) return code.data;
+  } catch {
+    throw new Error('QR_IMAGE_INVALID');
+  } finally {
+    bitmap?.close();
+  }
+  throw new Error('QR_IMAGE_NOT_FOUND');
+}
+
+export async function pasteQrImage() {
+  let items;
+  try {
+    items = await navigator.clipboard.read();
+  } catch {
+    throw new Error('QR_CLIPBOARD_UNAVAILABLE');
+  }
+  for (const item of items) {
+    const type = qrImageTypes.find(value => item.types.includes(value));
+    if (type) return scanQrImage(await item.getType(type));
+  }
+  throw new Error('QR_CLIPBOARD_EMPTY');
+}

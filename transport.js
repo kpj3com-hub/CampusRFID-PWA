@@ -22,7 +22,8 @@ export class HttpTransport {
     const lifetime = this.#lifetime.signal;
     const cancel = () => controller.abort();
     const timeout = setTimeout(cancel,route === 'status' ? 12000 : 20000);
-    const headers = {Authorization:`Bearer ${this.credential}`};
+    const headers = {};
+    if (this.credential !== undefined) headers.Authorization = `Bearer ${this.credential}`;
     if (value !== undefined) headers['Content-Type'] = 'application/json';
     try {
       if (lifetime.aborted || signal?.aborted) throw new ApiError('CONNECTION_FAILED');
@@ -33,9 +34,12 @@ export class HttpTransport {
         body:value === undefined ? undefined : JSON.stringify(value),
         credentials:'omit', redirect:'error', cache:'no-store', signal:controller.signal,
       });
-      const data = await response.json();
-      if (!response.ok) throw new ApiError(data.error || 'CONNECTION_FAILED');
-      return data;
+      if (response.status === 431) throw new ApiError('HTTP_431');
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new ApiError(data?.error || (response.status === 401 ? 'UNAUTHORIZED' : 'CONNECTION_FAILED'));
+      }
+      return await response.json();
     } catch (error) {
       if (error instanceof ApiError) throw error;
       throw new ApiError('CONNECTION_FAILED');

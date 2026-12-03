@@ -6,7 +6,11 @@ Use Campus RFID in Android Chrome, iOS Safari/Home Screen or Windows Edge/Chrome
 
 ## First-time setup
 
-Open **First-time setup** on Home or in Settings. Choose the operating system if automatic selection differs. Use the CA link supplied by your administrator, or scan or import the approved connection profile and download its embedded CA certificate. Confirm the CA with your administrator before installing it. Follow the pictured instructions, return to the same browser tab and select **Connect**. The browser validates HTTPS using system trust, and the app checks that the authenticated device and role match the profile before opening Home. Leave the passphrase blank for a temporary session, or enter a long passphrase to save an encrypted profile on that browser.
+1. Open **First-time setup** from Home or Settings. Scan the administrator-issued QR with the camera, import a PNG/JPG/WebP image or a `.campus-profile` file, or paste the QR image. The image is decoded on this device.
+2. The PWA checks HTTPS and the role first. If the check succeeds, continue directly to **Connect**. If HTTPS cannot be confirmed, check the device network and local-network permission, then follow the CA instructions when needed. Confirm the CA with the administrator before installing it. The administrator's HTTPS download link is available under **Advanced and troubleshooting**. Return to the same tab and check HTTPS again.
+3. Choose **Connect** after validation. Leave the passphrase blank for a temporary session, or enter a long passphrase to save an encrypted profile on that browser.
+
+**HTTP 431** means the device rejected the request headers. Ask the administrator to confirm the device firmware. Browsers sometimes hide preflight or TLS failures from the PWA. If HTTPS responds without credentials but the authenticated request fails, check browser permissions and firmware compatibility.
 
 ## Set up Wi-Fi without Internet
 

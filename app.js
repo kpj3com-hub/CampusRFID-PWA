@@ -1,6 +1,6 @@
 import {HttpTransport} from './transport.js';
 import {parseProfile,verifyProfile,sealProfile,openProfile} from './profile.js';
-import {scanQr} from './qr-camera.js';
+import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
 import {copy} from './i18n.js';
 import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
@@ -16,6 +16,7 @@ let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
 let page = 'home';
 let setupPlatform = detectPlatform(navigator);
 let setupProfile;
+let setupProof;
 let api;
 let authenticatedProfile;
 const savedProfileKey = 'campus-encrypted-profile';
@@ -216,7 +217,7 @@ async function updateView() {
 }
 async function navigate(next) {
   if (next !== 'registry') void cancelCapture();
-  if (page === 'setup' && next !== 'setup') setupProfile = undefined;
+  if (page === 'setup' && next !== 'setup') setupProfile = setupProof = undefined;
   flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
@@ -333,13 +334,68 @@ async function connectProfile(profile, passphrase = '') {
     profileSwitching = false;
   }
 }
-function firstSetup() {
+async function explainSetupConnectionFailure(endpoint) {
+  const probe = new HttpTransport(endpoint);
+  try {
+    await probe.request('status');
+    return 'AUTH_CONNECTION_FAILED';
+  } catch (error) {
+    if (error.message === 'HTTP_431') return 'HTTP_431';
+    if (error.message === 'UNAUTHORIZED') return 'AUTH_CONNECTION_FAILED';
+    return 'CONNECTION_FAILED';
+  } finally {
+    probe.close();
+  }
+}
+async function checkSetupProfile(profile) {
+  const candidate = new HttpTransport(profile.endpoint,profile.credential);
+  setupProof = 'checking';
+  flash.hidden = true;
+  render();
+  try {
+    verifyProfile(profile,await candidate.request('status'));
+    if (profile === setupProfile) setupProof = 'verified';
+  } catch (error) {
+    const code = error.message === 'CONNECTION_FAILED'
+      ? await explainSetupConnectionFailure(profile.endpoint) : error.message;
+    if (profile === setupProfile) setupProof = code;
+  } finally {
+    candidate.close();
+  }
+  if (profile === setupProfile && page === 'setup') render();
+}
+function profileInputs(receive, cameraLabel) {
+  const files = element('input');
+  files.name = 'profile';
+  files.type = 'file';
+  files.accept = ['.campus-profile','.json',...qrImageTypes].join(',');
+  files.required = true;
+  const actions = element('div',undefined,'actions');
+  const paste = button('pasteQr',async () => receive(await pasteQrImage()),'secondary');
+  actions.append(button(cameraLabel,async () => {
+    if (foregroundRequests !== 1) return;
+    const raw = await scanQr(t(cameraLabel),t('setupCancelCamera'));
+    if (raw !== null) await receive(raw);
+  }),paste);
+  const controls = element('div',undefined,'profile-inputs');
+  controls.append(actions,form([labelled('profileOrImage',files)],'importProfile',async data => {
+    const file = data.get('profile');
+    if (qrImageTypes.includes(file?.type)) return receive(await scanQrImage(file));
+    if (!file || !file.size || file.size > 16384) throw new Error('INVALID_PROFILE');
+    await receive(await file.text());
+  }));
+  controls.addEventListener('paste',event => {
+    const image = [...(event.clipboardData?.files ?? [])].find(file => qrImageTypes.includes(file.type));
+    if (!image) return;
+    event.preventDefault();
+    void act(async () => receive(await scanQrImage(image)));
+  });
+  return controls;
+}
+function caGuide(profile) {
   const platform = element('select');
-  const placeholder = element('option',t('setupSelectOS'));
-  placeholder.value = '';
-  platform.append(placeholder);
-  for (const key of platforms) {
-    const option = element('option',t(key));
+  for (const key of ['',...platforms]) {
+    const option = element('option',t(key || 'setupSelectOS'));
     option.value = key;
     platform.append(option);
   }
@@ -349,74 +405,68 @@ function firstSetup() {
     render();
     screen.querySelector('select').focus({preventScroll:true});
   });
-
-  const instructions = element('ol',undefined,'setup-steps');
+  const guide = element('div');
+  guide.append(button('setupDownloadCA',() => {
+    download(certificateBytes(profile.certificate),'campus-rfid-ca.cer','application/pkix-cert');
+  },'secondary'),labelled('setupOS',platform));
   if (setupPlatform) {
-    for (const step of copy[setupPlatform+'Steps'][language === 'en' ? 1 : 0]) {
-      instructions.append(element('li',step));
-    }
+    const figure = element('figure',undefined,'setup-illustration '+setupPlatform);
+    const caption = element('figcaption');
+    caption.append(uiIcon('settings'),element('span',t(setupPlatform)));
+    const steps = element('ol',undefined,'setup-steps');
+    for (const step of copy[setupPlatform+'Steps'][language === 'en' ? 1 : 0]) steps.append(element('li',step));
+    figure.append(caption,steps);
+    guide.append(figure);
   }
-  const illustration = element('figure',undefined,'setup-illustration '+setupPlatform);
-  const caption = element('figcaption');
-  caption.append(uiIcon('settings'),element('span',t(setupPlatform)));
-  illustration.append(caption,instructions);
-  const deviceGuide = panel(labelled('setupOS',platform),element('p',t('setupTrust')),
-    ...(setupPlatform ? [illustration] : []),element('p',t('setupResume'),'muted'));
-  deviceGuide.classList.add('setup-guide');
-  if (!setupProfile) {
-    deviceGuide.append(form([input('caUrl','setupCAUrl','','url')],'setupDownloadCA',async data => {
-      const url = new URL(data.get('caUrl'));
-      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('INVALID_ENDPOINT');
-      window.open(url.href,'_blank','noopener,noreferrer');
-    }));
-  }
-
+  guide.append(element('p',t('setupResume'),'muted'));
+  return guide;
+}
+function firstSetup() {
   const receive = async raw => {
-    if (raw === null || page !== 'setup') return;
+    if (page !== 'setup' || foregroundRequests !== 1) return;
     const profile = parseProfile(raw);
     if (!window.confirm(t('profileConfirm')+'\n'+profile.endpoint+'\n'+t(profile.role==='admin'?'roleAdmin':'roleTeacher'))) return;
     setupProfile = profile;
-    flash.hidden = true;
-    render();
+    await checkSetupProfile(profile);
   };
-  const file = element('input');
-  file.name = 'profile';
-  file.type = 'file';
-  file.accept = '.campus-profile,.json';
-  file.required = true;
-  const actions = panel(
-    element('h2',t('setupProfile')),
-    button('setupScan',async () => {
-      if (foregroundRequests !== 1) return;
-      await receive(await scanQr(t('setupScan'),t('setupCancelCamera')));
-    }),
-    form([labelled('profileFile',file)],'importProfile',async data => {
-      const selected = data.get('profile');
-      if (!selected || selected.size < 1 || selected.size > 16384) throw new Error('INVALID_PROFILE');
-      await receive(await selected.text());
-    }),
-  );
+  const profile = setupProfile;
+  const actions = panel(element('h2',t('setupStepProfile')),profileInputs(receive,'setupScan'));
+  const verification = panel(element('h2',t('setupStepCA')));
   const body = element('div',undefined,'setup-grid');
-  body.append(actions,deviceGuide);
-  if (setupProfile) {
-    const profile = setupProfile;
-    deviceGuide.append(button('setupDownloadCA',() => {
-      download(certificateBytes(profile.certificate),'campus-rfid-ca.cer','application/pkix-cert');
-    },'secondary'));
+  body.append(actions,verification);
+
+  if (!profile) {
+    verification.append(element('p',t('setupVerifyFirst'),'muted'));
+  } else if (setupProof === 'checking') {
+    verification.append(element('p',t('setupChecking'),'muted'));
+  } else if (setupProof === 'verified') {
+    verification.append(element('p',t('setupVerified')));
+  } else {
+    verification.append(element('p',t(setupProof),'muted'));
+    if (setupProof === 'CONNECTION_FAILED') verification.append(caGuide(profile));
+    verification.append(button('setupRetry',() => checkSetupProfile(profile),'secondary'));
+  }
+
+  const advanced = element('details',undefined,'setup-help');
+  advanced.append(element('summary',t('setupAdvanced')),
+    form([input('caUrl','setupCAUrl','','url')],'setupDownloadCA',async data => {
+      const url = new URL(data.get('caUrl'));
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('INVALID_ENDPOINT');
+      window.open(url.href,'_blank','noopener,noreferrer');
+    }),element('p',t('setupTroubleshoot'),'muted'));
+  verification.append(advanced);
+
+  if (profile && setupProof === 'verified') {
     const endpoint = input('hostname','endpoint',profile.endpoint,'url');
     const token = input('token','credential',profile.credential,'password');
     for (const field of [endpoint,token]) field.querySelector('input').readOnly = true;
-    actions.append(
+    body.append(panel(element('h2',t('setupStepConnect')),
       element('p',t(profile.role === 'admin' ? 'roleAdmin' : 'roleTeacher'),'role-badge'),
-      form([
-        endpoint,token,
+      form([endpoint,token,
         ...(globalThis.crypto?.subtle ? [input('passphrase','setupOptionalPassphrase','','password',true)] : []),
-      ],'connect',async data => connectProfile(profile,data.get('passphrase') ?? '')),
-    );
+      ],'connect',async data => connectProfile(profile,data.get('passphrase') ?? ''))));
   }
-  const help = element('details',undefined,'panel setup-help');
-  help.append(element('summary',t('setupHelp')),element('p',t('setupTroubleshoot')));
-  actions.append(help,button('settings',() => navigate('connection'),'secondary'));
+  actions.append(button('settings',() => navigate('connection'),'secondary'));
   return body;
 }
 function savedProfileControls() {
@@ -443,15 +493,8 @@ function savedProfileControls() {
     },'secondary')] : []),
   );
 }
-function profileControls(){
- const file=element('input');file.name='profile';file.type='file';file.accept='.campus-profile,.json';file.required=true;
- return panel(element('p',t('profileHint'),'muted'),
-   button('scanQr',async()=>{if(foregroundRequests!==1)return;const raw=await scanQr(t('scanQr'),t('cancel'));if(raw!==null)await useProfile(raw)},'secondary'),
-   form([labelled('profileFile',file)],'importProfile',async data=>{
-    const selected=data.get('profile');
-    if(!selected||selected.size<1||selected.size>16384)throw new Error('INVALID_PROFILE');
-    await useProfile(await selected.text());
-   }));
+function profileControls() {
+  return panel(element('p',t('profileHint'),'muted'),profileInputs(useProfile,'scanQr'));
 }
 function connection() {
   const setup = () => button('setupStart',() => navigate('setup'),'secondary');
