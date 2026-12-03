@@ -2,11 +2,14 @@ import {HttpTransport} from './transport.js';
 import {copy} from './i18n.js';
 import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
 
-const pages = ['home','attendance','loans','inventory','registry','history','reports','connection','backup'];
+const pages = ['home','history','reports','connection'];
+const modules = ['attendance','loans','inventory','registry'];
+const symbols = {home:'⌂',history:'≡',reports:'▥',connection:'⚙',attendance:'✓',loans:'⇄',inventory:'▣',registry:'▤'};
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
 let page = 'home';
 let api;
 let state;
+let reachable = false;
 let catalog;
 let eventLoop;
 let entity = 'subjects';
@@ -173,6 +176,8 @@ async function navigate(next) {
   page = next;
   if (page === 'history') historyOffset = 0;
   render();
+  window.scrollTo(0,0);
+  screen.focus({preventScroll:true});
   if (api && ['history','reports'].includes(page)) await updateView();
 }
 async function watch(client, signal) {
@@ -183,6 +188,7 @@ async function watch(client, signal) {
       const feed = await client.request('events?after=' + cursor, undefined, querySignal);
       cursor = feed.cursor;
       if (signal.aborted || client !== api) return;
+      if (!reachable) { reachable = true; if (page === 'home') render(); }
       if (!feed.events.length && !feed.reset) {
         await new Promise(resolve => setTimeout(resolve,750));
         continue;
@@ -198,14 +204,15 @@ async function watch(client, signal) {
       if (['home','connection','backup','history','reports'].includes(page) ||
           (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView();
     } catch {
-      if (signal.aborted) return;
+      if (signal.aborted || client !== api) return;
+      if (reachable) { reachable = false; if (page === 'home') render(); }
       await new Promise(resolve => setTimeout(resolve,3000));
     }
   }
 }
 function setupLink() {
   if (location.protocol !== 'https:' && !['localhost','127.0.0.1'].includes(location.hostname)) return element('span');
-  const link = element('a',t('wifiSetup'));
+  const link = element('a',t('wifiSetup'),'setup-link');
   link.href = 'https://192.168.4.1/setup';
   link.target = '_blank'; link.rel = 'noopener noreferrer';
   return panel(element('p',t('wifiSetupHint')),link);
@@ -221,8 +228,10 @@ function connection() {
         await api.request('clock',{epoch:Math.floor(Date.now()/1000)}); await refresh(); render();
       },'secondary')] : []),
     ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
+    element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+    button('backup',() => navigate('backup'),'secondary'),
     button('disconnect', () => {
-      eventLoop?.abort(); api = state = catalog = history = report = selectedRow = undefined;
+      eventLoop?.abort(); api = state = catalog = history = report = selectedRow = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
@@ -231,7 +240,7 @@ function connection() {
   ], 'connect', async data => {
     const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
     const [current, records] = await Promise.all([candidate.request('status'),candidate.request('catalog')]);
-    api = candidate; state = current; catalog = records;
+    api = candidate; state = current; catalog = records; reachable = true;
     eventLoop?.abort();
     eventLoop = new AbortController();
     status('connected');
@@ -265,12 +274,13 @@ function workflows(kind) {
     parts.push(element('p',t('found')+' · '+session.found+'   /   '+t('missing')+' · '+session.missing.length));
     if (session.missing.length) parts.push(element('p',session.missing.map(id => displayName('items',id)).join(', ')));
   }
+  if (!awaiting && (kind === 'attendance' || session.mode === 'student')) parts.push(element('p',t('closeWithTeacher'),'muted'));
   if (session.pendingItemId) parts.push(element('p',displayName('items',session.pendingItemId)));
   if (awaiting) parts.push(button('cancel',async () => {
     await api.request('session/cancel',{id:session.id}); await refresh(); render();
   },'secondary'));
   else if (kind === 'inventory' || session.mode === 'teacher') {
-    parts.push(button('confirm',async () => {
+    parts.push(button(kind === 'loans' ? 'saveLoan' : 'confirm',async () => {
       await api.request('session/confirm',{id:session.id}); await refresh(); render(); status('saved');
     }));
   }
@@ -430,29 +440,53 @@ function backup() {
     status(result.error ?? (result.pending ? 'BACKUP_PENDING' : 'acknowledged'),Boolean(result.error || result.pending));
   }));
 }
+function decoratedButton(key, label, run, style, iconStyle) {
+  const out = button(key,run,style);
+  const icon = element('span',symbols[key],iconStyle);
+  icon.setAttribute('aria-hidden','true');
+  out.replaceChildren(icon,element('span',t(label)));
+  return out;
+}
+function stat(value, key, tone) {
+  const card = element('div',undefined,'status-card '+tone);
+  card.append(element('strong',String(value)),element('span',t(key)));
+  return card;
+}
 function home() {
-  if (!api) return panel(element('p',t('connectFirst')),button('connect',() => navigate('connection')));
+  const controls = element('div',undefined,'actions');
+  const label = !api ? 'offlineDevice' : reachable ? 'connected' : 'reconnecting';
+  controls.append(element('span',t(label),'connection-state'+(reachable ? '' : ' offline')),
+    button(api ? 'deviceConnection' : 'connect',() => navigate('connection'),'secondary'));
+  const banner = panel(element('h2',api ? state.device.hostname : t('deviceConnection')),
+    ...(api ? [] : [element('p',t('connectFirst'),'muted')]), controls);
+  banner.classList.add('banner');
+  const body = element('div');
   const tiles = element('div',undefined,'tiles');
-  for (const key of ['attendance','loans','inventory','backup']) tiles.append(button(key,() => navigate(key),'tile'));
-  const alerts = button('outstanding',() => navigate('history'),'secondary');
-  alerts.textContent = t('outstanding')+' · '+(state.outstandingLoans ?? 0);
-  return panel(element('h2',state.device.hostname),alerts,element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),tiles);
+  for (const key of modules) tiles.append(decoratedButton(key,key,() => navigate(key),'tile '+key,'module-icon'));
+  body.append(banner,tiles);
+  if (!api) return body;
+  const counts = element('div',undefined,'summary-grid');
+  counts.append(stat(state.outstandingLoans ?? 0,'outstanding','sky'),
+    stat(state.sync.pending,'pending','peach'),stat(state.sync.acknowledged,'acknowledged','mint'));
+  if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount','sky'));
+  body.append(panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
+  return body;
 }
 function render() {
   document.documentElement.lang = language;
   document.querySelector('#language').textContent = language === 'th' ? 'English' : 'ไทย';
   const nav = document.querySelector('#nav');
   nav.replaceChildren(...pages.map(key => {
-    const link = button(key,() => navigate(key));
-    if (key === page) link.setAttribute('aria-current','page');
+    const link = decoratedButton(key,key === 'connection' ? 'settings' : key,() => navigate(key),undefined,'nav-icon');
+    if (key === page || key === 'connection' && page === 'backup') link.setAttribute('aria-current','page');
     return link;
   }));
   const view = {home,connection,registry,history:historyView,reports:reportView,backup};
   let body;
-  if (!api && !['home','connection'].includes(page)) body = home();
+  if (!api && !['home','connection'].includes(page)) body = panel(element('p',t('connectFirst')),button('connect',() => navigate('connection')));
   else if (['attendance','loans','inventory'].includes(page)) body = workflows(page);
   else body = view[page]();
-  screen.replaceChildren(element('h1',t(page)),body);
+  screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page)),body);
 }
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th'; localStorage.setItem('campus-language',language); render();

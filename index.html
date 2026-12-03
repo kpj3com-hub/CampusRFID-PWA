@@ -3,21 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#102a25">
+<meta name="theme-color" content="#e8ddfb">
 <meta name="description" content="Campus RFID — attendance, equipment loans, and inventory">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <link rel="manifest" href="./manifest.webmanifest">
-<link rel="apple-touch-icon" href="./icon-192.png">
-<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<link rel="icon" href="./favicon.png" type="image/png">
 <link rel="stylesheet" href="./styles.css">
 <title>Campus RFID</title>
 <script type="module" src="./app.js"></script>
 </head>
 <body>
-<header><div class="brand"><img src="./icon.svg" alt=""><span>Campus RFID</span></div><button id="language" class="language" type="button">English</button></header>
+<header><div class="brand"><img src="./icon-192.png" alt=""><span>Campus RFID</span></div><button id="language" class="language" type="button">English</button></header>
 <div class="layout">
+<main><div id="flash" role="status" aria-live="polite" hidden></div><div id="screen" tabindex="-1"></div></main>
 <aside><nav id="nav" aria-label="Campus RFID"></nav></aside>
-<main><div id="flash" role="status" aria-live="polite" hidden></div><div id="screen"></div></main>
 </div>
 <noscript>Campus RFID ต้องใช้ JavaScript / Campus RFID requires JavaScript.</noscript>
 </body>

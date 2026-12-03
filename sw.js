@@ -1,6 +1,6 @@
-const cacheName = 'campus-shell-v3';
+const cacheName = 'campus-shell-v4';
 const shell = ['./','./index.html','./styles.css','./app.js','./transport.js','./i18n.js','./files.js','./fflate.js',
-  './manifest.webmanifest','./icon.svg','./icon-192.png','./icon-512.png'];
+  './manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png'];
 const allowed = new Set(shell.map(file => new URL(file,self.registration.scope).href));
 self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell))));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys =>
