@@ -49,7 +49,7 @@ button.tile { justify-content:flex-start; flex-wrap:wrap; text-align:left; min-h
 .connection-state::before { content:'●'; font-size:.8em; }
 .connection-state.offline { color:#725326; }
 button,input,select { font:inherit; border-radius:12px; }
-button,.setup-link { display:inline-flex; align-items:center; justify-content:center; gap:.45rem; min-height:44px;
+button,.setup-link { display:inline-flex; align-items:center; justify-content:center; gap:.45rem; min-height:48px;
   padding:.55rem .8rem; border:1px solid var(--accent); font-weight:650; background:var(--accent); color:white; cursor:pointer; }
 button.secondary,.language,.setup-link { background:#ffffffdb; color:#432469; border-color:var(--outline); text-decoration:none; }
 button:hover:not(:disabled),.setup-link:hover { box-shadow:inset 0 0 0 2px #57578926; }
@@ -97,8 +97,8 @@ header { position:sticky; top:0; z-index:3; background:#fff; padding-inline:clam
 .panel,nav { background:#fff; border:1px solid #e6dff2; backdrop-filter:none; }
 .panel { border-radius:18px; }
 nav { border-radius:17px; }
-img.nav-icon,img.button-icon { width:1.65rem; height:1.65rem; flex:none; object-fit:contain; }
-img.module-icon { width:2.9rem; height:2.9rem; flex:none; background:none; }
+img.nav-icon,img.button-icon { width:1.85rem; height:1.85rem; flex:none; object-fit:contain; }
+img.module-icon { width:3.15rem; height:3.15rem; flex:none; background:none; }
 button.tile { background:#fff; border-color:#e2d8ee; }
 .tile.attendance,.tile.loans,.tile.inventory,.tile.registry { background:#fff; }
 .banner { background:#ece3fa; }
@@ -145,3 +145,6 @@ button,input,select,.setup-link { scroll-margin-top:7rem; }
   .cell-label { display:block; font-size:.84rem; color:var(--secondary); font-weight:650; }
 }
 @media (max-width:22rem) { .health-grid { grid-template-columns:minmax(0,1fr); } }
+
+.remember-checkbox { display:flex; align-items:center; gap:.65rem; min-height:48px; cursor:pointer; }
+.remember-checkbox input { width:1.5rem; height:1.5rem; min-height:0; margin:0; accent-color:var(--accent); }

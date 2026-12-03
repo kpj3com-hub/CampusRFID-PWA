@@ -1,5 +1,5 @@
 import {HttpTransport} from './transport.js';
-import {parseProfile,verifyProfile,sealProfile,openProfile} from './profile.js';
+import {parseProfile,verifyProfile,isVerifiedOperator,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
 import {copy} from './i18n.js';
@@ -19,7 +19,10 @@ let setupProfile;
 let setupProof;
 let api;
 let authenticatedProfile;
-const savedProfileKey = 'campus-encrypted-profile';
+const savedProfileKey = 'campus-remembered-operator';
+const legacyProfileKey = 'campus-encrypted-profile';
+let pendingReconnect;
+let reconnectFailed = false;
 let state;
 let reachable = false;
 let catalog;
@@ -55,15 +58,19 @@ function panel(...children) {
   return out;
 }
 function status(message, error = false) {
-  flash.textContent = t(message);
+  flash.dataset.message = message === 'CONNECTION_FAILED' && !navigator.onLine ? 'WIFI_UNAVAILABLE' : message;
+  flash.textContent = t(flash.dataset.message);
   flash.classList.toggle('error',error);
   flash.hidden = false;
-  if (error && page === 'setup') screen.querySelector('.setup-help')?.setAttribute('open','');
 }
 let foregroundRequests = 0;
 let profileSwitching = false;
 async function act(run) {
-  if(profileSwitching)return;
+  if (profileSwitching) return;
+  if (pendingReconnect) {
+    pendingReconnect.close();
+    pendingReconnect = undefined;
+  }
   foregroundRequests++;
   try { await run(); } catch (err) { status(err.message,true); }
   finally { foregroundRequests--; }
@@ -247,7 +254,7 @@ function pollingPaused() {
   const editing = document.activeElement;
   return foregroundRequests || capture || document.hidden ||
     (screen.contains(editing) && editing.matches('input, select, textarea') &&
-      (page === 'registry' || (editing.name === 'uid' && editing.value !== '')));
+      (['registry','connection','setup'].includes(page) || (editing.name === 'uid' && editing.value !== '')));
 }
 async function watch(client, signal) {
   let cursor = 0;
@@ -304,35 +311,79 @@ async function useProfile(raw) {
   if (!window.confirm(t('profileConfirm')+'\n'+profile.endpoint+'\n'+t(profile.role==='admin'?'roleAdmin':'roleTeacher'))) return;
   await connectProfile(profile);
 }
-async function connectProfile(profile, passphrase = '') {
+function savedOperator() {
+  return readRememberedOperator(localStorage.getItem(savedProfileKey));
+}
+async function activateConnection(client, current, profile) {
+  eventLoop?.abort();
+  api?.close();
+  catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
+  filter = {};
+  historyScope = '';
+  historyOffset = 0;
+  authenticatedProfile = profile;
+  api = client;
+  state = current;
+  reachable = true;
+  reconnectFailed = false;
+  eventLoop = new AbortController();
+  await navigate('home');
+  if (api === client) {
+    status('connected');
+    void watch(client,eventLoop.signal);
+  }
+}
+async function connectProfile(profile, remember = false) {
   if (foregroundRequests !== 1 || state?.session || capture) throw new Error('PROFILE_ACTIVE');
+  if (!profile) throw new Error('INVALID_PROFILE');
+  const candidate = new HttpTransport(profile.endpoint,profile.credential);
   profileSwitching = true;
   try {
     if (api) {
       const latest = await api.request('status');
       if (latest.session || capture) throw new Error('PROFILE_ACTIVE');
     }
-    const candidate = new HttpTransport(profile.endpoint,profile.credential);
     const current = await candidate.request('status');
     verifyProfile(profile,current);
-    if (passphrase) localStorage.setItem(savedProfileKey,await sealProfile(profile,passphrase));
-    eventLoop?.abort();
-    api?.close();
-    catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
-    filter = {};
-    historyScope = '';
-    historyOffset = 0;
-    authenticatedProfile = profile;
-    api = candidate;
-    state = current;
-    reachable = true;
-    eventLoop = new AbortController();
-    await navigate('home');
-    status('connected');
-    void watch(candidate,eventLoop.signal);
+    if (remember) localStorage.setItem(savedProfileKey,rememberOperator(profile,current));
+    await activateConnection(candidate,current,profile);
+  } catch (error) {
+    candidate.close();
+    throw error;
   } finally {
     profileSwitching = false;
   }
+}
+
+async function reconnectOnLaunch() {
+  const profile = savedOperator();
+  if (!profile?.auto) return;
+  const candidate = new HttpTransport(profile.endpoint,profile.credential);
+  pendingReconnect = candidate;
+  render();
+  try {
+    const current = await candidate.request('status');
+    if (pendingReconnect !== candidate) return;
+    verifyProfile(profile,current);
+    pendingReconnect = undefined;
+    await activateConnection(candidate,current,profile);
+  } catch (error) {
+    if (pendingReconnect !== candidate) return;
+    pendingReconnect = undefined;
+    candidate.close();
+    reconnectFailed = true;
+    render();
+    status(error.message,true);
+  }
+}
+
+function rememberCheckbox() {
+  const checkbox = element('input');
+  checkbox.name = 'rememberOperator';
+  checkbox.type = 'checkbox';
+  const label = labelled('profileRemember',checkbox);
+  label.classList.add('remember-checkbox');
+  return label;
 }
 async function explainSetupConnectionFailure(endpoint) {
   const probe = new HttpTransport(endpoint);
@@ -357,7 +408,8 @@ async function checkSetupProfile(profile) {
     if (profile === setupProfile) setupProof = 'verified';
   } catch (error) {
     const code = error.message === 'CONNECTION_FAILED'
-      ? await explainSetupConnectionFailure(profile.endpoint) : error.message;
+      ? navigator.onLine ? await explainSetupConnectionFailure(profile.endpoint) : 'WIFI_UNAVAILABLE'
+      : error.message;
     if (profile === setupProfile) setupProof = code;
   } finally {
     candidate.close();
@@ -460,38 +512,48 @@ function firstSetup() {
     const endpoint = input('hostname','endpoint',profile.endpoint,'url');
     const token = input('token','credential',profile.credential,'password');
     for (const field of [endpoint,token]) field.querySelector('input').readOnly = true;
+    advanced.append(endpoint,token);
+    const fields = profile.role === 'operator' ? [rememberCheckbox(),element('p',t('profileRememberHint'),'muted')] : [];
     body.append(panel(element('h2',t('setupStepConnect')),
       element('p',t(profile.role === 'admin' ? 'roleAdmin' : 'roleTeacher'),'role-badge'),
-      form([endpoint,token,
-        ...(globalThis.crypto?.subtle ? [input('passphrase','setupOptionalPassphrase','','password',true)] : []),
-      ],'connect',async data => connectProfile(profile,data.get('passphrase') ?? ''))));
+      form(fields,'connect',async data => connectProfile(profile,data.has('rememberOperator')))));
   }
   actions.append(button('settings',() => navigate('connection'),'secondary'));
   return body;
 }
 function savedProfileControls() {
-  if (!globalThis.crypto?.subtle) return element('span');
-  const saved = localStorage.getItem(savedProfileKey);
-  if (!saved && !authenticatedProfile) return document.createDocumentFragment();
+  const saved = savedOperator();
+  const operator = isVerifiedOperator(authenticatedProfile,state) ? authenticatedProfile : null;
+  const armed = saved?.auto && saved.endpoint === operator?.endpoint && saved.credential === operator?.credential;
+  if (!saved && !operator) return document.createDocumentFragment();
   return panel(
-    ...(authenticatedProfile ? [form([
-      input('passphrase','profilePassphrase','','password'),
-    ], 'profileRemember', async data => {
-      const encrypted = await sealProfile(authenticatedProfile,data.get('passphrase'));
-      localStorage.setItem(savedProfileKey,encrypted);
-      render();
-      status('profileRemembered');
-    })] : []),
-    ...(saved ? [form([
-      input('passphrase','profilePassphrase','','password'),
-    ], 'profileReconnect', async data => {
-      await useProfile(await openProfile(saved,data.get('passphrase')));
-    }),button('profileForget',() => {
-      localStorage.removeItem(savedProfileKey);
-      render();
-      status('profileForgotten');
-    },'secondary')] : []),
+    ...(operator && !armed ? [element('p',t('profileRememberHint'),'muted'),
+      button('profileRemember',() => {
+        localStorage.setItem(savedProfileKey,rememberOperator(operator,state));
+        render();
+        status('profileRemembered');
+      },'secondary')] : []),
+    ...(saved ? [
+      ...(!armed ? [button('profileReconnect',() => connectProfile(saved,true))] : []),
+      button('profileForget',() => {
+        localStorage.removeItem(savedProfileKey);
+        render();
+        status('profileForgotten');
+      },'secondary'),
+    ] : []),
   );
+}
+
+function connectionAdvanced(...content) {
+  const details = element('details',undefined,'setup-help');
+  details.append(element('summary',t('setupAdvanced')),...content);
+  if (localStorage.getItem(legacyProfileKey)) {
+    details.append(element('p',t('legacyProfileHint'),'muted'),button('legacyProfileForget',() => {
+      localStorage.removeItem(legacyProfileKey);
+      render();
+    },'secondary'));
+  }
+  return details;
 }
 function profileControls() {
   return panel(element('p',t('profileHint'),'muted'),profileInputs(useProfile,'scanQr'));
@@ -499,7 +561,7 @@ function profileControls() {
 function connection() {
   const setup = () => button('setupStart',() => navigate('setup'),'secondary');
   if (api) return panel(
-    element('h2',t('connected')), element('p',state.device.hostname + ' · ' + state.device.ip),
+    element('h2',t('connected')),
     setup(),profileControls(),savedProfileControls(),
     ...(state.role === 'admin' && state.capabilities?.includes('wifi-recovery') ? [button('wifiRecovery',async () => {
       await api.request('provision/recover',{}); status('wifiRecoveryHint');
@@ -513,28 +575,40 @@ function connection() {
       [button('setClock',async () => {
         await api.request('clock',{epoch:Math.floor(Date.now()/1000)}); await refresh(); render();
       },'secondary')] : []),
-    ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
-    element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+    connectionAdvanced(
+      element('p',state.device.hostname + ' · ' + state.device.ip),
+      ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
+      element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+    ),
     setupLink(),
     button('backup',() => navigate('backup'),'secondary'),
     button('disconnect', async () => {
+      const saved = savedOperator();
+      if (saved?.auto) {
+        const {endpoint,credential} = saved;
+        localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
+      }
       await cancelCapture();
       eventLoop?.abort(); api.close(); authenticatedProfile = undefined; catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
-      filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
+      filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
+      reconnectFailed = false; flash.hidden = true; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
-  return panel(setup(),element('p',t('hint'),'muted'), form([
-    input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
-  ], 'connect', async data => {
-    const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
-    const current = await candidate.request('status');
-    api = candidate; state = current; catalog = catalogLoading = undefined; reachable = true;
-    eventLoop?.abort();
-    eventLoop = new AbortController();
-    status('connected');
-    await navigate('home');
-    void watch(candidate,eventLoop.signal);
-  }),profileControls(),savedProfileControls(),setupLink());
+  return panel(setup(),profileControls(),savedProfileControls(),setupLink(),
+    connectionAdvanced(element('p',t('hint'),'muted'),form([
+      input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
+    ],'connect',async data => {
+      const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
+      try {
+        const current = await candidate.request('status');
+        if (!['admin','operator'].includes(current.role)) throw new Error('PROFILE_MISMATCH');
+        const profile = {endpoint:candidate.endpoint,credential:data.get('credential'),role:current.role};
+        await activateConnection(candidate,current,isVerifiedOperator(profile,current) ? profile : undefined);
+      } catch (error) {
+        candidate.close();
+        throw error;
+      }
+    })));
 }
 function workflows(kind) {
   const session = state.session;
@@ -812,10 +886,13 @@ function stat(value, key, tone) {
 }
 function home() {
   const controls = element('div',undefined,'actions');
-  const label = !api ? 'offlineDevice' : reachable ? 'connected' : 'reconnecting';
+  const label = pendingReconnect ? 'reconnecting' : !api ? 'offlineDevice' : reachable ? 'connected' : 'reconnecting';
   controls.append(element('span',t(label),'connection-state'+(reachable ? '' : ' offline')),
     button(api ? 'deviceConnection' : 'setupStart',() => navigate(api ? 'connection' : 'setup'),'secondary'));
-  const banner = panel(element('h2',api ? state.device.hostname : t('deviceConnection')),
+  if (reconnectFailed && savedOperator()) {
+    controls.append(button('profileReconnect',() => connectProfile(savedOperator(),true),'secondary'));
+  }
+  const banner = panel(element('h2',t('deviceConnection')),
     ...(api ? [] : [element('p',t('connectFirst'),'muted')]), controls);
   banner.classList.add('banner');
   const body = element('div');
@@ -868,7 +945,11 @@ function render() {
   screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page === 'setup' ? 'setupStart' : page)),body);
 }
 document.querySelector('#language').addEventListener('click',() => {
-  language = language === 'th' ? 'en' : 'th'; localStorage.setItem('campus-language',language); render();
+  language = language === 'th' ? 'en' : 'th';
+  localStorage.setItem('campus-language',language);
+  if (!flash.hidden) flash.textContent = t(flash.dataset.message);
+  render();
 });
 render();
+void reconnectOnLaunch();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
