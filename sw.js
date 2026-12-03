@@ -1,4 +1,4 @@
-const cacheName = 'campus-shell-v4';
+const cacheName = 'campus-shell-v5';
 const shell = ['./','./index.html','./styles.css','./app.js','./transport.js','./i18n.js','./files.js','./fflate.js',
   './manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png'];
 const allowed = new Set(shell.map(file => new URL(file,self.registration.scope).href));

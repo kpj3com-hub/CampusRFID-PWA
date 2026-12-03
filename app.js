@@ -45,8 +45,11 @@ function status(message, error = false) {
   flash.classList.toggle('error',error);
   flash.hidden = false;
 }
+let foregroundRequests = 0;
 async function act(run) {
+  foregroundRequests++;
   try { await run(); } catch (err) { status(err.message,true); }
+  finally { foregroundRequests--; }
 }
 function button(key, run, cls) {
   const out = element('button',t(key),cls);
@@ -126,9 +129,8 @@ function table(headers, rows) {
 }
 
 async function refresh(client = api, reloadCatalog = false) {
-  const [current, records] = await Promise.all([
-    client.request('status'), reloadCatalog ? client.request('catalog') : Promise.resolve(catalog),
-  ]);
+  const current = await client.request('status');
+  const records = reloadCatalog ? await client.request('catalog') : catalog;
   if (client === api) { state = current; catalog = records; }
 }
 
@@ -172,6 +174,7 @@ async function updateView() {
   render();
 }
 async function navigate(next) {
+  if (next !== 'registry') void cancelCapture();
   flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
@@ -180,17 +183,28 @@ async function navigate(next) {
   screen.focus({preventScroll:true});
   if (api && ['history','reports'].includes(page)) await updateView();
 }
+function pollingPaused() {
+  const editing = document.activeElement;
+  return foregroundRequests || capture || document.hidden ||
+    (screen.contains(editing) && editing.matches('input, select, textarea') &&
+      (page === 'registry' || (editing.name === 'uid' && editing.value !== '')));
+}
 async function watch(client, signal) {
   let cursor = 0;
   while (!signal.aborted && client === api) {
+    if (pollingPaused()) {
+      await new Promise(resolve => setTimeout(resolve,500));
+      continue;
+    }
     try {
       const querySignal = AbortSignal.any([signal,AbortSignal.timeout(21000)]);
       const feed = await client.request('events?after=' + cursor, undefined, querySignal);
-      cursor = feed.cursor;
       if (signal.aborted || client !== api) return;
+      if (pollingPaused()) continue;
+      cursor = feed.cursor;
       if (!reachable) { reachable = true; if (page === 'home') render(); }
       if (!feed.events.length && !feed.reset) {
-        await new Promise(resolve => setTimeout(resolve,750));
+        await new Promise(resolve => setTimeout(resolve,state?.session ? 700 : 1800));
         continue;
       }
       const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
@@ -231,6 +245,7 @@ function connection() {
     element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
     button('backup',() => navigate('backup'),'secondary'),
     button('disconnect', () => {
+      void cancelCapture();
       eventLoop?.abort(); api = state = catalog = history = report = selectedRow = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
@@ -239,7 +254,8 @@ function connection() {
     input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
   ], 'connect', async data => {
     const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
-    const [current, records] = await Promise.all([candidate.request('status'),candidate.request('catalog')]);
+    const current = await candidate.request('status');
+    const records = await candidate.request('catalog');
     api = candidate; state = current; catalog = records; reachable = true;
     eventLoop?.abort();
     eventLoop = new AbortController();
@@ -294,11 +310,81 @@ function workflows(kind) {
   }
   return panel(...parts);
 }
+let capture;
+async function cancelCapture(current = capture) {
+  if (!current) return;
+  if (capture === current) capture = undefined;
+  try { await current.client.request('rfid/capture/cancel',{key:current.key}); }
+  catch { /* The reader expires disconnected captures. */ }
+}
+async function waitForCapture(current) {
+  while (capture === current && current.state.phase === 'waiting') {
+    await new Promise(resolve => setTimeout(resolve,650));
+    if (capture !== current) return;
+    try {
+      const next = await current.client.request('rfid/capture/status',{key:current.key});
+      if (capture !== current) return;
+      const changed = next.phase !== current.state.phase;
+      current.state = next;
+      if (changed) render();
+    } catch (error) {
+      if (capture !== current) return;
+      if (error.message === 'CAPTURE_NOT_FOUND') {
+        capture = undefined; render(); status('captureExpired'); return;
+      }
+      await new Promise(resolve => setTimeout(resolve,2000));
+    }
+  }
+}
+async function confirmCapture(current) {
+  let result;
+  try { result = await current.client.request('rfid/capture/confirm',{key:current.key}); }
+  catch (error) {
+    if (error.message !== 'CONNECTION_FAILED') throw error;
+    try { result = await current.client.request('rfid/capture/status',{key:current.key}); }
+    catch { throw new Error('CAPTURE_UNCERTAIN'); }
+  }
+  if (result.phase !== 'saved') throw new Error('CAPTURE_UNCERTAIN');
+  if (capture === current) capture = undefined;
+  await refresh(current.client,true);
+  if (api === current.client) { render(); status('saved'); }
+}
+function enrolment(target, row) {
+  const title = element('h2',t(target === 'cards' ? 'enrolCard' : 'enrolTag'));
+  if (!capture) {
+    const fields = target === 'cards'
+      ? [select('personId','personId',options('people'),row?.personId)]
+      : [
+        input('id','id',row?.id ?? ''), input('name','name',row?.name ?? ''),
+        select('categoryId','category',options('categories'),row?.categoryId),
+        select('condition','condition',choices(['ok','damaged']),row?.condition),
+      ];
+    return panel(title,form(fields,target === 'cards' ? 'enrolScanCard' : 'enrolScanTag',async data => {
+      const client = api;
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('');
+      const record = Object.fromEntries(data);
+      const state = await client.request('rfid/capture/start',{key,entity:target,record});
+      const current = {client,key,state,label:target === 'cards' ? displayName('people',record.personId) : record.name};
+      if (api !== client || page !== 'registry' || entity !== target) {
+        void cancelCapture(current); return;
+      }
+      capture = current; render(); void waitForCapture(current);
+    }));
+  }
+  const current = capture;
+  return panel(title,element('p',current.label),
+    ...(current.state.phase === 'captured' ? [
+      element('strong',t('uid')+' · '+current.state.uid),element('p',t('enrolPreview')),
+      button('enrolConfirm',() => confirmCapture(current)),
+    ] : [element('p',t(current.state.reason || 'enrolPresent'))]),
+    button('cancel',async () => { await cancelCapture(current); render(); },'secondary'));
+}
 function registry() {
   const enabled = state.role === 'admin' ? ['people','cards','subjects','items','categories'] : ['subjects'];
   if (!enabled.includes(entity)) entity = 'subjects';
   const tabs = element('div',undefined,'actions');
   for (const type of enabled) tabs.append(button(type,() => {
+    if (entity !== type) void cancelCapture();
     entity = type; selectedRow = undefined; importPreview = undefined; render();
   },entity === type ? '' : 'secondary'));
   const row = selectedRow;
@@ -343,7 +429,8 @@ function registry() {
       selectedRow = undefined; await refresh(api,true); render(); status('saved');
     }));
   }
-  return panel(tabs,element('h2',t(entity)),edit,...extra,table(['id','name','operation','edit'],rows));
+  const canCapture = state.role === 'admin' && state.capabilities?.includes('rfid-capture') && ['cards','items'].includes(entity);
+  return panel(tabs,element('h2',t(entity)),...(canCapture ? [enrolment(entity,row)] : []),edit,...extra,table(['id','name','operation','edit'],rows));
 }
 function importView(kind) {
   const file = element('input');
