@@ -11,6 +11,8 @@ let api;
 let state;
 let reachable = false;
 let catalog;
+let catalogLoading;
+const catalogPages = new Set(['attendance','loans','inventory','registry','history','reports']);
 let eventLoop;
 let entity = 'subjects';
 let selectedRow;
@@ -181,7 +183,24 @@ async function navigate(next) {
   render();
   window.scrollTo(0,0);
   screen.focus({preventScroll:true});
-  if (api && ['history','reports'].includes(page)) await updateView();
+  if (api && catalogPages.has(page)) await showPageData();
+}
+async function showPageData() {
+  const client = api;
+  if (!client) return;
+  if (!catalog) {
+    const loading = catalogLoading ?? client.request('catalog');
+    catalogLoading = loading;
+    render();
+    try {
+      const records = await loading;
+      if (api === client) catalog = records;
+    } finally {
+      if (catalogLoading === loading) catalogLoading = undefined;
+      if (api === client) render();
+    }
+  }
+  if (api === client && ['history','reports'].includes(page)) await updateView();
 }
 function pollingPaused() {
   const editing = document.activeElement;
@@ -198,18 +217,26 @@ async function watch(client, signal) {
     }
     try {
       const querySignal = AbortSignal.any([signal,AbortSignal.timeout(21000)]);
-      const feed = await client.request('events?after=' + cursor, undefined, querySignal);
+      const feed = await client.request('events?after=' + cursor + '&snapshot=1', undefined, querySignal);
       if (signal.aborted || client !== api) return;
       if (pollingPaused()) continue;
       cursor = feed.cursor;
-      if (!reachable) { reachable = true; if (page === 'home') render(); }
+      const recovering = !reachable;
+      if (recovering) { reachable = true; if (page === 'home') render(); }
       if (!feed.events.length && !feed.reset) {
-        await new Promise(resolve => setTimeout(resolve,state?.session ? 700 : 1800));
+        if (recovering) await refresh(client);
+        await new Promise(resolve => setTimeout(resolve,state?.session ? 300 : 1800));
         continue;
       }
       const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
       const wasActive = state?.session;
-      await refresh(client,changed);
+      if (feed.snapshot) {
+        state = feed.snapshot;
+        if (changed && catalog) {
+          const records = await client.request('catalog');
+          if (client === api) catalog = records;
+        }
+      } else await refresh(client,changed && Boolean(catalog));
       if (signal.aborted || client !== api) return;
       const rejection = feed.events.at(-1);
       if (wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
@@ -246,7 +273,7 @@ function connection() {
     button('backup',() => navigate('backup'),'secondary'),
     button('disconnect', () => {
       void cancelCapture();
-      eventLoop?.abort(); api = state = catalog = history = report = selectedRow = undefined; reachable = false;
+      eventLoop?.abort(); catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
@@ -255,8 +282,7 @@ function connection() {
   ], 'connect', async data => {
     const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
     const current = await candidate.request('status');
-    const records = await candidate.request('catalog');
-    api = candidate; state = current; catalog = records; reachable = true;
+    api = candidate; state = current; catalog = catalogLoading = undefined; reachable = true;
     eventLoop?.abort();
     eventLoop = new AbortController();
     status('connected');
@@ -571,6 +597,9 @@ function render() {
   const view = {home,connection,registry,history:historyView,reports:reportView,backup};
   let body;
   if (!api && !['home','connection'].includes(page)) body = panel(element('p',t('connectFirst')),button('connect',() => navigate('connection')));
+  else if (api && catalogPages.has(page) && !catalog) body = catalogLoading
+    ? panel(element('p',t('catalogLoading')))
+    : panel(button('catalogLoad',showPageData));
   else if (['attendance','loans','inventory'].includes(page)) body = workflows(page);
   else body = view[page]();
   screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page)),body);

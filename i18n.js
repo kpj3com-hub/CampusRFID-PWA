@@ -20,6 +20,7 @@ export const copy = {
   closeWithTeacher:['สแกนบัตรอาจารย์ที่เปิดรอบอีกครั้งเพื่อปิดรอบ','Scan the opening teacher card again to close the session.'],
   saveLoan:['บันทึกและสำรองข้อมูล','Save and back up'],
   home:['หน้าหลัก','Home'], attendance:['เช็กชื่อ','Attendance'], loans:['เบิก–คืน','Loans & returns'],
+  catalogLoading:['กำลังโหลดทะเบียน','Loading catalog'], catalogLoad:['โหลดทะเบียน','Load catalog'],
   inventory:['ตรวจนับ','Inventory'], registry:['ทะเบียน','Registry'], history:['ประวัติ','History'],
   reports:['รายงาน','Reports'], connection:['การเชื่อมต่อ','Connection'], backup:['สำรองข้อมูล','Backup'],
   endpoint:['ที่อยู่ HTTPS ของอุปกรณ์','Device HTTPS address'], credential:['รหัสเข้าใช้งานอุปกรณ์','Device access token'],
