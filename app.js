@@ -1,4 +1,6 @@
 import {HttpTransport} from './transport.js';
+import {parseProfile,verifyProfile,sealProfile,openProfile} from './profile.js';
+import {scanQr} from './qr-camera.js';
 import {copy} from './i18n.js';
 import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
 
@@ -8,6 +10,8 @@ const symbols = {home:'⌂',history:'≡',reports:'▥',connection:'⚙',attenda
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
 let page = 'home';
 let api;
+let authenticatedProfile;
+const savedProfileKey = 'campus-encrypted-profile';
 let state;
 let reachable = false;
 let catalog;
@@ -48,7 +52,9 @@ function status(message, error = false) {
   flash.hidden = false;
 }
 let foregroundRequests = 0;
+let profileSwitching = false;
 async function act(run) {
+  if(profileSwitching)return;
   foregroundRequests++;
   try { await run(); } catch (err) { status(err.message,true); }
   finally { foregroundRequests--; }
@@ -161,17 +167,25 @@ async function loadReport(client,filters) {
   merged.attendance = [...rounds.values()];
   return merged;
 }
+let viewRequest = 0;
 async function updateView() {
-  if (page === 'history') {
+  const client = api;
+  const requestedPage = page;
+  const request = ++viewRequest;
+  if (requestedPage === 'history') {
     const query = new URLSearchParams({offset:String(historyOffset)});
     if (historyScope) {
       const [key,value] = historyScope.split(':');
       query.set(key,value);
     }
-    history = await api.request('history?'+query);
+    const rows = await client.request('history?'+query);
+    if (client !== api || requestedPage !== page || request !== viewRequest) return;
+    history = rows;
   }
-  if (page === 'reports') {
-    report = await loadReport(api,filter);
+  if (requestedPage === 'reports') {
+    const rows = await loadReport(client,filter);
+    if (client !== api || requestedPage !== page || request !== viewRequest) return;
+    report = rows;
   }
   render();
 }
@@ -216,8 +230,7 @@ async function watch(client, signal) {
       continue;
     }
     try {
-      const querySignal = AbortSignal.any([signal,AbortSignal.timeout(21000)]);
-      const feed = await client.request('events?after=' + cursor + '&snapshot=1', undefined, querySignal);
+      const feed = await client.request('events?after=' + cursor + '&snapshot=1', undefined, signal);
       if (signal.aborted || client !== api) return;
       if (pollingPaused()) continue;
       cursor = feed.cursor;
@@ -241,7 +254,8 @@ async function watch(client, signal) {
       const rejection = feed.events.at(-1);
       if (wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
       if (wasActive && !state.session && feed.events.some(event => event.type === 'session.closed')) status('saved');
-      if (page === 'reports' && !feed.reset && !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) continue;
+      if (['reports','history'].includes(page) && !feed.reset &&
+          !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) continue;
       if (['home','connection','backup','history','reports'].includes(page) ||
           (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView();
     } catch {
@@ -258,11 +272,68 @@ function setupLink() {
   link.target = '_blank'; link.rel = 'noopener noreferrer';
   return panel(element('p',t('wifiSetupHint')),link);
 }
+async function useProfile(raw){
+ const p=parseProfile(raw);
+ if(foregroundRequests!==1||state?.session||capture)throw new Error('PROFILE_ACTIVE');
+ if(!window.confirm(t('profileConfirm')+'\n'+p.endpoint+'\n'+t(p.role==='admin'?'roleAdmin':'roleTeacher')))return;
+ profileSwitching=true;
+ try {
+ if(api){const latest=await api.request('status');if(latest.session||capture)throw new Error('PROFILE_ACTIVE')}
+ const candidate=new HttpTransport(p.endpoint,p.credential);
+ const current=await candidate.request('status');
+ verifyProfile(p,current);
+ // Stop the old credentials and clear all previously authenticated data before switching.
+ eventLoop?.abort();api?.close();api=state=catalog=history=report=selectedRow=catalogLoading=undefined;
+ filter={};historyScope='';historyOffset=0;importPreview=undefined;reachable=false;render();
+ authenticatedProfile=p;
+ api=candidate;state=current;reachable=true;eventLoop=new AbortController();
+ await navigate('home');status('connected');void watch(candidate,eventLoop.signal);
+ } finally {profileSwitching=false;}
+}
+function savedProfileControls() {
+  if (!globalThis.crypto?.subtle) return element('span');
+  const saved = localStorage.getItem(savedProfileKey);
+  return panel(
+    ...(authenticatedProfile ? [form([
+      input('passphrase','profilePassphrase','','password'),
+    ], 'profileRemember', async data => {
+      const encrypted = await sealProfile(authenticatedProfile,data.get('passphrase'));
+      localStorage.setItem(savedProfileKey,encrypted);
+      render();
+      status('profileRemembered');
+    })] : []),
+    ...(saved ? [form([
+      input('passphrase','profilePassphrase','','password'),
+    ], 'profileReconnect', async data => {
+      await useProfile(await openProfile(saved,data.get('passphrase')));
+    }),button('profileForget',() => {
+      localStorage.removeItem(savedProfileKey);
+      render();
+      status('profileForgotten');
+    },'secondary')] : []),
+  );
+}
+function profileControls(){
+ const file=element('input');file.name='profile';file.type='file';file.accept='.campus-profile,.json';file.required=true;
+ return panel(element('p',t('profileHint'),'muted'),
+   button('scanQr',async()=>{if(foregroundRequests!==1)return;const raw=await scanQr(t('scanQr'),t('cancel'));if(raw!==null)await useProfile(raw)},'secondary'),
+   form([labelled('profileFile',file)],'importProfile',async data=>{
+    const selected=data.get('profile');
+    if(!selected||selected.size<1||selected.size>16384)throw new Error('INVALID_PROFILE');
+    await useProfile(await selected.text());
+   }));
+}
 function connection() {
   if (api) return panel(
     element('h2',t('connected')), element('p',state.device.hostname + ' · ' + state.device.ip),
+    element('p',t(state.role==='admin'?'roleAdmin':'roleTeacher')),profileControls(),savedProfileControls(),
     ...(state.role === 'admin' && state.capabilities?.includes('wifi-recovery') ? [button('wifiRecovery',async () => {
       await api.request('provision/recover',{}); status('wifiRecoveryHint');
+    },'secondary')] : []),
+    ...(state.role === 'admin' && state.capabilities?.includes('wifi-forget') ? [button('wifiForget',async () => {
+      if (!confirm(t('wifiForgetConfirm'))) return;
+      await api.request('provision/forget-wifi',{confirm:true});
+      status('wifiForgetScheduled');
     },'secondary')] : []),
     ...(state.role === 'admin' && state.device.clockValid === false && state.capabilities?.includes('clock-bootstrap') ?
       [button('setClock',async () => {
@@ -270,10 +341,11 @@ function connection() {
       },'secondary')] : []),
     ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
     element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+    setupLink(),
     button('backup',() => navigate('backup'),'secondary'),
-    button('disconnect', () => {
-      void cancelCapture();
-      eventLoop?.abort(); catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
+    button('disconnect', async () => {
+      await cancelCapture();
+      eventLoop?.abort(); api.close(); authenticatedProfile = undefined; catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
@@ -288,7 +360,7 @@ function connection() {
     status('connected');
     await navigate('home');
     void watch(candidate,eventLoop.signal);
-  }),setupLink());
+  }),profileControls(),savedProfileControls(),setupLink());
 }
 function workflows(kind) {
   const session = state.session;
