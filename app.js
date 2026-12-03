@@ -43,6 +43,8 @@ let pendingReconnect;
 let state;
 let reachable = false;
 let rfidObserved = false;
+let latestWorkflowScan;
+let wakeEventPoll;
 let catalog;
 let catalogLoading;
 const catalogPages = new Set(['attendance','loans','inventory','registry','history','reports']);
@@ -65,7 +67,7 @@ let installedInTab = false;
 let showInstallHelp = false;
 const t = key => copy[key]?.[language === 'en' ? 1 : 0] ?? String(key);
 const empty = () => element('p',t('noRows'),'muted');
-const rowName = row => language === 'en' ? row?.nameEn ?? row?.name : row?.name;
+const rowName = row => language === 'en' ? row?.nameEn || row?.name : row?.name || row?.nameEn;
 const displayName = (entity, id) => rowName(catalog?.[entity]?.find(row => row.id === id)) ?? id;
 const prettyDate = value => value ? new Date(value).toLocaleString(language === 'th' ? 'th-TH' : 'en-GB') : '—';
 
@@ -295,14 +297,17 @@ function hasDraft() {
     [...screen.querySelectorAll('form')].some(form => editedForms.has(form)));
 }
 
-function traverse(depth, done) {
+function traverse(depth, done, onTimeout) {
   const entry = routeEntry(browserHistory.state);
   if (!entry) return;
   if (entry.depth === depth) { done?.(); return; }
   const pending = {depth,done};
   traversal = pending;
   setTimeout(() => {
-    if (traversal === pending) traversal = undefined;
+    if (traversal === pending) {
+      traversal = undefined;
+      onTimeout?.();
+    }
   },750);
   browserHistory.go(depth - entry.depth);
 }
@@ -366,6 +371,11 @@ function showLeaveDialog(confirmAction, exit) {
 
 function leaveApp() {
   if (foregroundRequests) return;
+  if (installedMode.matches || navigator.standalone === true) {
+    window.close();
+    if (!window.closed) status('exitWindow');
+    return;
+  }
   leaving = true;
   leaveTimer = setTimeout(() => {
     leaving = false;
@@ -406,6 +416,26 @@ function applyHistoryRoute(entry, cancelLocalCapture = false) {
   importPreview = undefined;
   currentRoute = entry;
   void act(() => showRoute(entry.route,cancelLocalCapture));
+}
+
+function backWithinApp() {
+  const dialog = document.querySelector('dialog[open]');
+  if (dialog) { dialog.close(); return; }
+  if (page === 'home' || traversal || leaving || foregroundRequests) return;
+  const entry = routeEntry(browserHistory.state);
+  const parent = subRoutes.has(page) && currentRoute.depth === 3
+    ? {route:'connection',depth:2} : {route:'home',depth:1};
+  const showParent = () => {
+    browserHistory.replaceState({[routeKey]:parent},'');
+    applyHistoryRoute(parent);
+  };
+  const fallback = () => {
+    if (hasDraft()) showLeaveDialog(showParent,false);
+    else showParent();
+  };
+  if (entry?.route === page && entry.depth > 1) {
+    traverse(entry.depth - 1,() => onBackOrForward({state:browserHistory.state}),fallback);
+  } else fallback();
 }
 
 async function navigate(next) {
@@ -464,11 +494,31 @@ function pollingPaused() {
     (screen.contains(editing) && editing.matches('input, select, textarea') &&
       (['registry','connection','setup'].includes(page) || (editing.name === 'uid' && editing.value !== '')));
 }
+function waitForEventPoll(ms) {
+  return new Promise(resolve => {
+    const wake = () => {
+      clearTimeout(timer);
+      if (wakeEventPoll === wake) wakeEventPoll = undefined;
+      resolve();
+    };
+    const timer = setTimeout(wake,ms);
+    wakeEventPoll = wake;
+  });
+}
+function rememberWorkflowScan(events, round) {
+  if (!round) return;
+  for (const {type,data} of events) {
+    if ((type === 'scan.accepted' || type === 'session.closed') && data?.id === round.id &&
+        (data.personId || data.itemId)) {
+      latestWorkflowScan = {id:data.id,kind:round.kind,personId:data.personId,itemId:data.itemId};
+    }
+  }
+}
 async function watch(client, connectionSignal) {
   let cursor = 0;
   let initialized = false;
   while (!connectionSignal.aborted && client === api) {
-    await delay(!reachable ? 3000 : state?.session ? 300 : 2000);
+    await waitForEventPoll(!reachable ? 3000 : state?.session ? 300 : 2000);
     if (connectionSignal.aborted || client !== api) return;
     if (pollingPaused()) continue;
     await runBackground(async signal => {
@@ -502,6 +552,7 @@ async function watch(client, connectionSignal) {
           if (stale()) return;
         }
         reachable = true;
+        rememberWorkflowScan(feed.events,state.session ?? wasActive);
         if (initialized && feed.events.some(event => event.type === 'scan.accepted')) rfidObserved = true;
         const rejection = feed.events.at(-1);
         if (initialized && wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
@@ -542,6 +593,7 @@ function savedOperator() {
 }
 async function activateConnection(client, current, restoreRoute = false) {
   eventLoop?.abort();
+  wakeEventPoll?.();
   api?.close();
   catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
   filter = {};
@@ -551,6 +603,7 @@ async function activateConnection(client, current, restoreRoute = false) {
   state = current;
   reachable = true;
   rfidObserved = false;
+  latestWorkflowScan = undefined;
   eventLoop = new AbortController();
   if (restoreRoute) await act(() => showRoute(page));
   else if (page === 'home') render();
@@ -848,7 +901,9 @@ function connection() {
         localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
       }
       await cancelCapture();
-      eventLoop?.abort(); api.close(); catalogLoading = undefined; api = state = catalog = history = report = selectedRow = undefined; reachable = false;
+      eventLoop?.abort(); wakeEventPoll?.(); api.close(); catalogLoading = undefined;
+      api = state = catalog = history = report = selectedRow = undefined;
+      latestWorkflowScan = undefined; reachable = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
       flash.hidden = true; render();
     },'secondary'));
@@ -873,6 +928,12 @@ function workflows(kind) {
   if (session && session.kind !== kind) {
     return panel(element('p',t('another')),button(session.kind, () => navigate(session.kind)));
   }
+  const scan = latestWorkflowScan?.kind === kind && (!session || latestWorkflowScan.id === session.id)
+    ? latestWorkflowScan : undefined;
+  const scannedNames = [scan?.personId && displayName('people',scan.personId),
+    scan?.itemId && displayName('items',scan.itemId)].filter(Boolean);
+  const latest = element('p',scannedNames.length ? t('latestScan')+' · '+scannedNames.join(' / ') : '');
+  latest.hidden = !scannedNames.length;
   if (!session) {
     const fields = kind === 'attendance'
       ? [select('subjectId','subject',options('subjects')),select('action','action',choices(['in','out'])),
@@ -880,26 +941,40 @@ function workflows(kind) {
       : [select('categoryId','category',options('categories'))];
     if (kind === 'loans') fields.push(select('mode','borrower',choices(['teacher','student'])),
       select('action','action',choices(['borrow','return'])));
-    return panel(form(fields,'prepare',async data => {
+    return panel(latest,form(fields,'prepare',async data => {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
       await api.request('session/start',value); await refresh(); render();
+      wakeEventPoll?.();
     }));
   }
   const awaiting = session.stage === 'await_teacher';
   const prompt = awaiting ? 'scanTeacher' : kind === 'attendance' ? 'scanStudents' :
     session.mode === 'student' ? 'scanLoans' : 'scanItems';
-  const parts = [element('h2',t(prompt)),element('p',t('count')+' · '+(session.recordCount ?? session.records.length))];
+  const count = session.recordCount ?? session.records.length;
+  const parts = [element('h2',t(prompt)),element('p',t('count')+' · '+count),latest];
+  if (session.teacherId) parts.push(element('p',t('teacher')+' · '+displayName('people',session.teacherId)));
+  if (session.borrowerId) parts.push(element('p',t('borrowerName')+' · '+displayName('people',session.borrowerId)));
   if (kind === 'inventory' && !awaiting) {
     parts.push(element('p',t('found')+' · '+session.found+'   /   '+t('missing')+' · '+session.missing.length));
     if (session.missing.length) parts.push(element('p',session.missing.map(id => displayName('items',id)).join(', ')));
   }
   if (!awaiting && (kind === 'attendance' || session.mode === 'student')) parts.push(element('p',t('closeWithTeacher'),'muted'));
   if (session.pendingItemId) parts.push(element('p',displayName('items',session.pendingItemId)));
-  if (awaiting) parts.push(button('cancel',async () => {
-    await api.request('session/cancel',{id:session.id}); await refresh(); render();
+  const canCancelLoan = kind === 'loans' && session.stage === 'active' && count === 0 &&
+    ['teacher','student'].includes(session.mode) &&
+    state.capabilities?.includes('loan-draft-cancel');
+  if (awaiting || canCancelLoan) parts.push(button(canCancelLoan ? 'cancelLoanDraft' : 'cancel',async () => {
+    if (canCancelLoan && !window.confirm(t('cancelLoanPrompt'))) return;
+    try { await api.request('session/cancel',{id:session.id}); }
+    catch (error) {
+      if (error.message !== 'CANNOT_CANCEL') throw error;
+      await refresh(); render(); status('CANNOT_CANCEL',true); return;
+    }
+    latestWorkflowScan = undefined;
+    await refresh(); render(); status('roundCancelled');
   },'secondary'));
-  else if (kind === 'inventory' || session.mode === 'teacher') {
+  if (!awaiting && (kind === 'inventory' || session.mode === 'teacher')) {
     parts.push(button(kind === 'loans' ? 'saveLoan' : 'confirm',async () => {
       await api.request('session/confirm',{id:session.id}); await refresh(); render(); status('saved');
     }));
@@ -907,6 +982,7 @@ function workflows(kind) {
   if (state.simulator && state.role === 'admin') {
     parts.push(element('h2',t('demo')),form([input('uid','uid')],'scan',async data => {
       const result = await api.request('sim/scan',{uid:data.get('uid')});
+      if (result.closed?.teacherId) latestWorkflowScan = {id:session.id,kind,personId:result.closed.teacherId};
       await refresh(); render();
       if (result.transactionId) status('saved');
       else screen.querySelector('[name=uid]')?.focus();
@@ -1223,7 +1299,19 @@ function render() {
     : panel(button('catalogLoad',showPageData));
   else if (['attendance','loans','inventory'].includes(page)) body = workflows(page);
   else body = view[page]();
-  screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page === 'setup' ? 'setupStart' : page)),body);
+  const heading = element('h1',t(page === 'connection' ? 'settings' : page === 'setup' ? 'setupStart' : page));
+  if (page === 'home') screen.replaceChildren(heading,body);
+  else {
+    const title = element('div',undefined,'page-heading');
+    const back = element('button',undefined,'secondary page-back');
+    back.type = 'button';
+    const arrow = element('span','←');
+    arrow.setAttribute('aria-hidden','true');
+    back.append(arrow,element('span',t('back')));
+    back.addEventListener('click',event => { if (event.detail <= 1) backWithinApp(); });
+    title.append(back,heading);
+    screen.replaceChildren(title,body);
+  }
 }
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th';

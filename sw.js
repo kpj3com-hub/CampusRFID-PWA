@@ -1,4 +1,4 @@
-const cacheName = 'campus-shell-v15';
+const cacheName = 'campus-shell-v16';
 const shell = ['./','./index.html','./styles.css','./app.js','./setup.js','./transport.js','./i18n.js','./files.js','./fflate.js','./jsQR.js','./profile.js','./qr-camera.js',
   './manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png',
   './ui-attendance.png','./ui-loans.png','./ui-inventory.png','./ui-registry.png','./ui-home.png','./ui-history.png','./ui-reports.png','./ui-settings.png','./ui-rfid.png','./ui-confirm.png','./ui-esp32.png','./ui-wifi.png','./ui-qr.png','./ui-backup.png','./ui-xlsx.png','./ui-pdf.png'];
