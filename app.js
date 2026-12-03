@@ -1,14 +1,21 @@
 import {HttpTransport} from './transport.js';
 import {parseProfile,verifyProfile,sealProfile,openProfile} from './profile.js';
 import {scanQr} from './qr-camera.js';
+import {certificateBytes,detectPlatform,platforms} from './setup.js';
 import {copy} from './i18n.js';
 import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
 
 const pages = ['home','history','reports','connection'];
 const modules = ['attendance','loans','inventory','registry'];
-const symbols = {home:'⌂',history:'≡',reports:'▥',connection:'⚙',attendance:'✓',loans:'⇄',inventory:'▣',registry:'▤'};
+const actionIcons = {
+  scanQr:'qr', setupScan:'qr', connect:'esp32', setupStart:'wifi', backup:'backup',
+  enrolScanCard:'rfid', enrolScanTag:'rfid', confirm:'confirm', saveLoan:'confirm',
+  exportXlsx:'xlsx', downloadTemplate:'xlsx', exportPdf:'pdf',
+};
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
 let page = 'home';
+let setupPlatform = detectPlatform(navigator);
+let setupProfile;
 let api;
 let authenticatedProfile;
 const savedProfileKey = 'campus-encrypted-profile';
@@ -50,6 +57,7 @@ function status(message, error = false) {
   flash.textContent = t(message);
   flash.classList.toggle('error',error);
   flash.hidden = false;
+  if (error && page === 'setup') screen.querySelector('.setup-help')?.setAttribute('open','');
 }
 let foregroundRequests = 0;
 let profileSwitching = false;
@@ -59,8 +67,17 @@ async function act(run) {
   try { await run(); } catch (err) { status(err.message,true); }
   finally { foregroundRequests--; }
 }
+function uiIcon(name, css = 'button-icon') {
+  const icon = element('img',undefined,css);
+  icon.src = './ui-'+name+'.png';
+  icon.alt = '';
+  icon.decoding = 'async';
+  return icon;
+}
+
 function button(key, run, cls) {
   const out = element('button',t(key),cls);
+  if (actionIcons[key]) out.prepend(uiIcon(actionIcons[key]));
   out.type = 'button';
   out.addEventListener('click', async () => {
     out.disabled = true;
@@ -117,17 +134,25 @@ function table(headers, rows) {
   if (!rows.length) return empty();
   const holder = element('div',undefined,'scroll');
   const grid = element('table');
+  grid.setAttribute('role','table');
   const headings = grid.createTHead().insertRow();
+  headings.setAttribute('role','row');
   for (const header of headers) {
     const th = element('th',t(header));
     th.scope = 'col';
+    th.setAttribute('role','columnheader');
     headings.append(th);
   }
   const body = grid.createTBody();
   for (const row of rows) {
     const line = body.insertRow();
-    for (const value of row) {
+    line.setAttribute('role','row');
+    for (const [index,value] of row.entries()) {
       const cell = line.insertCell();
+      cell.setAttribute('role','cell');
+      const label = element('span',headers[index],'cell-label');
+      label.setAttribute('aria-hidden','true');
+      cell.append(label);
       if (value instanceof Node) cell.append(value);
       else cell.textContent = value ?? '—';
     }
@@ -191,6 +216,7 @@ async function updateView() {
 }
 async function navigate(next) {
   if (next !== 'registry') void cancelCapture();
+  if (page === 'setup' && next !== 'setup') setupProfile = undefined;
   flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
@@ -272,27 +298,131 @@ function setupLink() {
   link.target = '_blank'; link.rel = 'noopener noreferrer';
   return panel(element('p',t('wifiSetupHint')),link);
 }
-async function useProfile(raw){
- const p=parseProfile(raw);
- if(foregroundRequests!==1||state?.session||capture)throw new Error('PROFILE_ACTIVE');
- if(!window.confirm(t('profileConfirm')+'\n'+p.endpoint+'\n'+t(p.role==='admin'?'roleAdmin':'roleTeacher')))return;
- profileSwitching=true;
- try {
- if(api){const latest=await api.request('status');if(latest.session||capture)throw new Error('PROFILE_ACTIVE')}
- const candidate=new HttpTransport(p.endpoint,p.credential);
- const current=await candidate.request('status');
- verifyProfile(p,current);
- // Stop the old credentials and clear all previously authenticated data before switching.
- eventLoop?.abort();api?.close();api=state=catalog=history=report=selectedRow=catalogLoading=undefined;
- filter={};historyScope='';historyOffset=0;importPreview=undefined;reachable=false;render();
- authenticatedProfile=p;
- api=candidate;state=current;reachable=true;eventLoop=new AbortController();
- await navigate('home');status('connected');void watch(candidate,eventLoop.signal);
- } finally {profileSwitching=false;}
+async function useProfile(raw) {
+  const profile = parseProfile(raw);
+  if (!window.confirm(t('profileConfirm')+'\n'+profile.endpoint+'\n'+t(profile.role==='admin'?'roleAdmin':'roleTeacher'))) return;
+  await connectProfile(profile);
+}
+async function connectProfile(profile, passphrase = '') {
+  if (foregroundRequests !== 1 || state?.session || capture) throw new Error('PROFILE_ACTIVE');
+  profileSwitching = true;
+  try {
+    if (api) {
+      const latest = await api.request('status');
+      if (latest.session || capture) throw new Error('PROFILE_ACTIVE');
+    }
+    const candidate = new HttpTransport(profile.endpoint,profile.credential);
+    const current = await candidate.request('status');
+    verifyProfile(profile,current);
+    if (passphrase) localStorage.setItem(savedProfileKey,await sealProfile(profile,passphrase));
+    eventLoop?.abort();
+    api?.close();
+    catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
+    filter = {};
+    historyScope = '';
+    historyOffset = 0;
+    authenticatedProfile = profile;
+    api = candidate;
+    state = current;
+    reachable = true;
+    eventLoop = new AbortController();
+    await navigate('home');
+    status('connected');
+    void watch(candidate,eventLoop.signal);
+  } finally {
+    profileSwitching = false;
+  }
+}
+function firstSetup() {
+  const platform = element('select');
+  const placeholder = element('option',t('setupSelectOS'));
+  placeholder.value = '';
+  platform.append(placeholder);
+  for (const key of platforms) {
+    const option = element('option',t(key));
+    option.value = key;
+    platform.append(option);
+  }
+  platform.value = setupPlatform;
+  platform.addEventListener('change',() => {
+    setupPlatform = platform.value;
+    render();
+    screen.querySelector('select').focus({preventScroll:true});
+  });
+
+  const instructions = element('ol',undefined,'setup-steps');
+  if (setupPlatform) {
+    for (const step of copy[setupPlatform+'Steps'][language === 'en' ? 1 : 0]) {
+      instructions.append(element('li',step));
+    }
+  }
+  const illustration = element('figure',undefined,'setup-illustration '+setupPlatform);
+  const caption = element('figcaption');
+  caption.append(uiIcon('settings'),element('span',t(setupPlatform)));
+  illustration.append(caption,instructions);
+  const deviceGuide = panel(labelled('setupOS',platform),element('p',t('setupTrust')),
+    ...(setupPlatform ? [illustration] : []),element('p',t('setupResume'),'muted'));
+  deviceGuide.classList.add('setup-guide');
+  if (!setupProfile) {
+    deviceGuide.append(form([input('caUrl','setupCAUrl','','url')],'setupDownloadCA',async data => {
+      const url = new URL(data.get('caUrl'));
+      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('INVALID_ENDPOINT');
+      window.open(url.href,'_blank','noopener,noreferrer');
+    }));
+  }
+
+  const receive = async raw => {
+    if (raw === null || page !== 'setup') return;
+    const profile = parseProfile(raw);
+    if (!window.confirm(t('profileConfirm')+'\n'+profile.endpoint+'\n'+t(profile.role==='admin'?'roleAdmin':'roleTeacher'))) return;
+    setupProfile = profile;
+    flash.hidden = true;
+    render();
+  };
+  const file = element('input');
+  file.name = 'profile';
+  file.type = 'file';
+  file.accept = '.campus-profile,.json';
+  file.required = true;
+  const actions = panel(
+    element('h2',t('setupProfile')),
+    button('setupScan',async () => {
+      if (foregroundRequests !== 1) return;
+      await receive(await scanQr(t('setupScan'),t('setupCancelCamera')));
+    }),
+    form([labelled('profileFile',file)],'importProfile',async data => {
+      const selected = data.get('profile');
+      if (!selected || selected.size < 1 || selected.size > 16384) throw new Error('INVALID_PROFILE');
+      await receive(await selected.text());
+    }),
+  );
+  const body = element('div',undefined,'setup-grid');
+  body.append(actions,deviceGuide);
+  if (setupProfile) {
+    const profile = setupProfile;
+    deviceGuide.append(button('setupDownloadCA',() => {
+      download(certificateBytes(profile.certificate),'campus-rfid-ca.cer','application/pkix-cert');
+    },'secondary'));
+    const endpoint = input('hostname','endpoint',profile.endpoint,'url');
+    const token = input('token','credential',profile.credential,'password');
+    for (const field of [endpoint,token]) field.querySelector('input').readOnly = true;
+    actions.append(
+      element('p',t(profile.role === 'admin' ? 'roleAdmin' : 'roleTeacher'),'role-badge'),
+      form([
+        endpoint,token,
+        ...(globalThis.crypto?.subtle ? [input('passphrase','setupOptionalPassphrase','','password',true)] : []),
+      ],'connect',async data => connectProfile(profile,data.get('passphrase') ?? '')),
+    );
+  }
+  const help = element('details',undefined,'panel setup-help');
+  help.append(element('summary',t('setupHelp')),element('p',t('setupTroubleshoot')));
+  actions.append(help,button('settings',() => navigate('connection'),'secondary'));
+  return body;
 }
 function savedProfileControls() {
   if (!globalThis.crypto?.subtle) return element('span');
   const saved = localStorage.getItem(savedProfileKey);
+  if (!saved && !authenticatedProfile) return document.createDocumentFragment();
   return panel(
     ...(authenticatedProfile ? [form([
       input('passphrase','profilePassphrase','','password'),
@@ -324,9 +454,10 @@ function profileControls(){
    }));
 }
 function connection() {
+  const setup = () => button('setupStart',() => navigate('setup'),'secondary');
   if (api) return panel(
     element('h2',t('connected')), element('p',state.device.hostname + ' · ' + state.device.ip),
-    element('p',t(state.role==='admin'?'roleAdmin':'roleTeacher')),profileControls(),savedProfileControls(),
+    setup(),profileControls(),savedProfileControls(),
     ...(state.role === 'admin' && state.capabilities?.includes('wifi-recovery') ? [button('wifiRecovery',async () => {
       await api.request('provision/recover',{}); status('wifiRecoveryHint');
     },'secondary')] : []),
@@ -349,7 +480,7 @@ function connection() {
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined; render();
     },'secondary'));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
-  return panel(element('p',t('hint'),'muted'), form([
+  return panel(setup(),element('p',t('hint'),'muted'), form([
     input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
   ], 'connect', async data => {
     const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
@@ -627,8 +758,7 @@ function backup() {
 }
 function decoratedButton(key, label, run, style, iconStyle) {
   const out = button(key,run,style);
-  const icon = element('span',symbols[key],iconStyle);
-  icon.setAttribute('aria-hidden','true');
+  const icon = uiIcon(key === 'connection' ? 'settings' : key,iconStyle);
   out.replaceChildren(icon,element('span',t(label)));
   return out;
 }
@@ -641,7 +771,7 @@ function home() {
   const controls = element('div',undefined,'actions');
   const label = !api ? 'offlineDevice' : reachable ? 'connected' : 'reconnecting';
   controls.append(element('span',t(label),'connection-state'+(reachable ? '' : ' offline')),
-    button(api ? 'deviceConnection' : 'connect',() => navigate('connection'),'secondary'));
+    button(api ? 'deviceConnection' : 'setupStart',() => navigate(api ? 'connection' : 'setup'),'secondary'));
   const banner = panel(element('h2',api ? state.device.hostname : t('deviceConnection')),
     ...(api ? [] : [element('p',t('connectFirst'),'muted')]), controls);
   banner.classList.add('banner');
@@ -654,27 +784,45 @@ function home() {
   counts.append(stat(state.outstandingLoans ?? 0,'outstanding','sky'),
     stat(state.sync.pending,'pending','peach'),stat(state.sync.acknowledged,'acknowledged','mint'));
   if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount','sky'));
-  body.append(panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
+  const health = element('div',undefined,'health-grid');
+  const add = (icon,key,value) => {
+    const card = element('div',undefined,'health-card');
+    card.append(uiIcon(icon),element('span',t(key)),element('strong',value));
+    health.append(card);
+  };
+  add('esp32','healthDevice',t(reachable ? 'connected' : 'reconnecting'));
+  add('rfid','healthReader',t(!reachable || !state.capabilities?.includes('rfid-capture')
+    ? 'healthUnknown' : state.session ? 'healthSession' : 'healthSupported'));
+  add('wifi','healthNetwork',t(!reachable || state.device.online === undefined
+    ? 'healthUnknown' : state.device.online ? 'connected' : 'offlineDevice'));
+  add('backup',state.simulator ? 'backup' : 'healthSheets', t(reachable
+    ? state.sync.pending > 0 ? 'pending' : 'healthQueueEmpty' : 'healthUnknown'));
+  body.append(health,panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
+
   return body;
 }
 function render() {
   document.documentElement.lang = language;
   document.querySelector('#language').textContent = language === 'th' ? 'English' : 'ไทย';
+  const role = document.querySelector('#current-role');
+  role.hidden = !api;
+  role.textContent = api ? t(state.role === 'admin' ? 'roleAdmin' : 'roleTeacher') : '';
   const nav = document.querySelector('#nav');
-  nav.replaceChildren(...pages.map(key => {
+  nav.replaceChildren(...['home',...modules,...pages.slice(1)].map(key => {
     const link = decoratedButton(key,key === 'connection' ? 'settings' : key,() => navigate(key),undefined,'nav-icon');
-    if (key === page || key === 'connection' && page === 'backup') link.setAttribute('aria-current','page');
+    if (modules.includes(key)) link.classList.add('desktop-module');
+    if (key === page || key === 'connection' && ['backup','setup'].includes(page)) link.setAttribute('aria-current','page');
     return link;
   }));
-  const view = {home,connection,registry,history:historyView,reports:reportView,backup};
+  const view = {home,connection,setup:firstSetup,registry,history:historyView,reports:reportView,backup};
   let body;
-  if (!api && !['home','connection'].includes(page)) body = panel(element('p',t('connectFirst')),button('connect',() => navigate('connection')));
+  if (!api && !['home','connection','setup'].includes(page)) body = panel(element('p',t('connectFirst')),button('setupStart',() => navigate('setup')));
   else if (api && catalogPages.has(page) && !catalog) body = catalogLoading
     ? panel(element('p',t('catalogLoading')))
     : panel(button('catalogLoad',showPageData));
   else if (['attendance','loans','inventory'].includes(page)) body = workflows(page);
   else body = view[page]();
-  screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page)),body);
+  screen.replaceChildren(element('h1',t(page === 'connection' ? 'settings' : page === 'setup' ? 'setupStart' : page)),body);
 }
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th'; localStorage.setItem('campus-language',language); render();
