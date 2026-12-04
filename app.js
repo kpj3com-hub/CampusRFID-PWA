@@ -48,6 +48,14 @@ let latestWorkflowScan;
 let wakeEventPoll;
 let catalog;
 let catalogLoading;
+let loanAvailability;
+let homeCatalogRequested = false;
+const lastCategoryKey = 'campus-last-equipment-category';
+let lastCategory = localStorage.getItem(lastCategoryKey) ?? '';
+let equipmentQuery = '';
+const equipmentPage = {loans:0,inventory:0};
+let redrawEquipment;
+const catalogIndex = new WeakMap();
 const catalogPages = new Set(['attendance','loans','inventory','registry','history','reports']);
 let eventLoop;
 let entity = 'subjects';
@@ -72,7 +80,15 @@ let showInstallHelp = false;
 const t = key => copy[key]?.[language === 'en' ? 1 : 0] ?? String(key);
 const empty = () => element('p',t('noRows'),'muted');
 const rowName = row => language === 'en' ? row?.nameEn || row?.name : row?.name || row?.nameEn;
-const displayName = (entity, id) => rowName(catalog?.[entity]?.find(row => row.id === id)) ?? id;
+function catalogRow(entity,id) {
+  const rows = catalog?.[entity];
+  if (!rows) return;
+  if (!catalogIndex.has(rows)) catalogIndex.set(rows,new Map(rows.map(row => [row.id,row])));
+  return catalogIndex.get(rows).get(id);
+}
+const displayName = (entity, id) => rowName(catalogRow(entity,id)) ?? id;
+const errorText = code => t(Object.hasOwn(copy,code) ? code : 'deviceCommandError');
+const knownDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const prettyDate = value => value ? new Date(value).toLocaleString(language === 'th' ? 'th-TH' : 'en-GB') : '—';
 
 function element(tag, content, css) {
@@ -88,7 +104,7 @@ function panel(...children) {
 }
 function status(message, error = false) {
   flash.dataset.message = message === 'CONNECTION_FAILED' && !navigator.onLine ? 'WIFI_UNAVAILABLE' : message;
-  flash.textContent = t(flash.dataset.message);
+  flash.textContent = error ? errorText(flash.dataset.message) : t(flash.dataset.message);
   flash.classList.toggle('error',error);
   flash.hidden = false;
 }
@@ -239,7 +255,7 @@ async function refresh(client = api, reloadCatalog = false, signal) {
   if (signal?.aborted || client !== api) return;
   if (current?.role !== state.role || !Object.hasOwn(current,'session')) throw new Error('PROFILE_MISMATCH');
   const records = reloadCatalog ? await client.request('catalog',undefined,signal) : catalog;
-  if (!signal?.aborted && client === api) { state = current; catalog = records; return current; }
+  if (!signal?.aborted && client === api) { state = current; if (reloadCatalog) useCatalog(records); return current; }
 }
 
 function updateSessionRecovery() {
@@ -261,6 +277,9 @@ function completeSessionRecovery(client) {
   const {message,id} = sessionRecovery;
   sessionRecovery = undefined;
   if (message === 'roundCancelled' && latestWorkflowScan?.id === id) latestWorkflowScan = undefined;
+  if (message === 'saved' && latestWorkflowScan?.id === id) {
+    latestWorkflowScan = {...latestWorkflowScan,pending:false,saved:true};
+  }
   updateSessionRecovery();
   if (message) status(message,message === 'sessionResultUnknown' || message === 'CANNOT_CANCEL');
   else flash.hidden = true;
@@ -278,13 +297,16 @@ async function reconcileSession(pending) {
     reachable = false;
     flash.hidden = true;
     updateSessionRecovery();
+    updateWorkConnection();
+    redrawEquipment?.();
     return;
   }
   const keepDraft = !before && !state.session && hasSessionDraft();
   reachable = true;
   completeSessionRecovery(client);
   if (!keepDraft) render();
-  if (state.session) wakeEventPoll?.();
+  else { updateWorkConnection(); redrawEquipment?.(); }
+  wakeEventPoll?.();
 }
 
 async function sessionAction(action, data) {
@@ -293,6 +315,7 @@ async function sessionAction(action, data) {
   let message;
   try {
     const reply = await client.request('session/'+action,data);
+    if (client === api && reply?.loanChange) applyLoanChange(reply.loanChange);
     if (action === 'cancel') message = reply?.cancelled === true ? 'roundCancelled' : 'sessionResultUnknown';
     else if (action === 'confirm') message = reply?.transactionId ? 'saved' : 'sessionResultUnknown';
     else if (!reply?.id) message = 'sessionResultUnknown';
@@ -317,8 +340,10 @@ async function loadReport(client,filters,signal) {
     const slice = await client.request('report?'+query,undefined,signal);
     if (revision !== undefined && slice.revision !== revision) throw new Error('REPORT_CHANGED');
     revision = slice.revision;
+    merged.checkInCount = slice.checkInCount;
+    merged.checkOutCount = slice.checkOutCount;
     for (const row of slice.attendance) {
-      const key = JSON.stringify([row.subjectId,row.year,row.term,row.occurrence]);
+      const key = row.roundId ?? JSON.stringify([row.subjectId,row.year,row.term,row.occurrence]);
       if (!rounds.has(key)) rounds.set(key,{...row,present:[],absent:[]});
       rounds.get(key).present.push(...row.present);
       rounds.get(key).absent.push(...row.absent);
@@ -397,7 +422,7 @@ function updateLeaveDialog(failure) {
   exitDialog.querySelector('[data-leave-confirm]').disabled = Boolean(foregroundRequests);
   const feedback = exitDialog.querySelector('[data-leave-feedback]');
   if (foregroundRequests) feedback.textContent = t('leaveBusy');
-  else if (failure) feedback.textContent = t(
+  else if (failure) feedback.textContent = errorText(
     ['CONNECTION_FAILED','CAPTURE_UNCERTAIN'].includes(failure) ? 'leaveUncertain' : failure,
   );
   else if (sessionRecovery) feedback.textContent = t('sessionStatusUnavailable');
@@ -544,6 +569,10 @@ async function showRoute(next, cancelLocalCapture = false) {
   window.scrollTo(0,0);
   screen.focus({preventScroll:true});
   if (cancellation) await cancellation;
+  if (api && page === 'home' && state?.session && !catalog) {
+    await loadHomeCatalog(api);
+    if (page === 'home' && catalog) render();
+  }
   if (api && catalogPages.has(page)) await showPageData();
 }
 async function showPageData() {
@@ -555,7 +584,7 @@ async function showPageData() {
     render();
     try {
       const records = await loading;
-      if (api === client) catalog = records;
+      if (api === client) useCatalog(records);
     } finally {
       if (catalogLoading === loading) catalogLoading = undefined;
       if (api === client) render();
@@ -580,15 +609,54 @@ function waitForEventPoll(ms) {
     wakeEventPoll = wake;
   });
 }
-function rememberWorkflowScan(events, round) {
-  if (!round) return;
-  for (const {type,data} of events) {
-    if ((type === 'scan.accepted' || type === 'session.closed') && data?.id === round.id &&
-        (data.personId || data.itemId)) {
-      latestWorkflowScan = {id:data.id,kind:round.kind,personId:data.personId,itemId:data.itemId};
+function useCatalog(records) {
+  catalog = records;
+  if (Number.isSafeInteger(records?.loanRevision) && Array.isArray(records.loanedItemIds)) {
+    if (!loanAvailability || records.loanRevision >= loanAvailability.revision) {
+      loanAvailability = {revision:records.loanRevision,ids:new Set(records.loanedItemIds)};
     }
   }
 }
+
+function applyLoanChange(data) {
+  if (!loanAvailability || data.previousLoanRevision !== loanAvailability.revision ||
+      !Number.isSafeInteger(data.loanRevision) || typeof data.loanItemId !== 'string' ||
+      typeof data.loaned !== 'boolean') return;
+  if (data.loaned) loanAvailability.ids.add(data.loanItemId);
+  else loanAvailability.ids.delete(data.loanItemId);
+  loanAvailability.revision = data.loanRevision;
+}
+
+function rememberWorkflowScan(events, round) {
+  if (!round) return;
+  for (const {type,data} of events) {
+    if (!data || (data.id !== round.id && !(type === 'scan.rejected' && !data.id))) continue;
+    if (type === 'scan.rejected' && data.code) {
+      latestWorkflowScan = {id:round.id,kind:round.kind,error:data.code};
+    } else if (type === 'session.closed' && !data.personId && !data.loanItemId && latestWorkflowScan?.id === round.id) {
+      latestWorkflowScan = {...latestWorkflowScan,error:undefined,pending:false,saved:true};
+    } else if (type === 'scan.accepted' && (data.personId || data.itemId) ||
+               type === 'session.closed' && (data.personId || data.loanItemId)) {
+      const pending = data.pending ?? (type === 'scan.accepted' &&
+        (round.kind !== 'loans' || round.mode === 'teacher' || !data.itemId));
+      latestWorkflowScan = {id:round.id,kind:round.kind,personId:data.personId,
+        itemId:data.itemId ?? data.loanItemId,pending,saved:type === 'session.closed' || data.loaned !== undefined};
+    }
+  }
+}
+
+async function loadHomeCatalog(client,signal) {
+  if (page !== 'home' || !state?.session || catalog || homeCatalogRequested) return;
+  homeCatalogRequested = true;
+  try {
+    const records = await client.request('catalog',undefined,signal);
+    if (client === api && !signal?.aborted) useCatalog(records);
+    else if (client === api) homeCatalogRequested = false;
+  } catch {
+    if (client === api && signal?.aborted) homeCatalogRequested = false;
+  }
+}
+
 async function watch(client, connectionSignal) {
   let cursor = 0;
   let initialized = false;
@@ -609,7 +677,11 @@ async function watch(client, connectionSignal) {
             if (stale()) return;
             reachable = true;
             completeSessionRecovery(client);
+            updateWorkConnection();
+            if (page === 'home') await loadHomeCatalog(client,signal);
+            if (stale()) return;
             if (page === 'home' || (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) render();
+            else redrawEquipment?.();
           }
           cursor = feed.cursor;
           initialized = true;
@@ -622,7 +694,7 @@ async function watch(client, connectionSignal) {
           if (changed && catalog) {
             const records = await client.request('catalog',undefined,signal);
             if (stale()) return;
-            catalog = records;
+            useCatalog(records);
           }
           state = feed.snapshot;
         } else {
@@ -630,8 +702,12 @@ async function watch(client, connectionSignal) {
           if (stale()) return;
         }
         reachable = true;
+        for (const event of feed.events) if (event.data) applyLoanChange(event.data);
+        await loadHomeCatalog(client,signal);
+        if (stale()) return;
+        updateWorkConnection();
         const reconciled = completeSessionRecovery(client);
-        rememberWorkflowScan(feed.events,state.session ?? wasActive);
+        rememberWorkflowScan(feed.events,state.session ?? wasActive ?? latestWorkflowScan);
         if (initialized && feed.events.some(event => event.type === 'scan.accepted')) rfidObserved = true;
         const rejection = feed.events.at(-1);
         if (initialized && wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
@@ -645,13 +721,18 @@ async function watch(client, connectionSignal) {
         }
         if (['home','connection','backup','history','reports'].includes(page) ||
             (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView(signal);
+        else redrawEquipment?.();
         if (!stale()) {
           cursor = feed.cursor;
           initialized = true;
         }
       } catch {
         if (stale()) return;
-        if (reachable) { reachable = false; if (page === 'home') render(); }
+        if (reachable) {
+          reachable = false;
+          if (page === 'home') render();
+          else { updateWorkConnection(); redrawEquipment?.(); }
+        }
       }
     });
   }
@@ -675,7 +756,8 @@ async function activateConnection(client, current, restoreRoute = false) {
   eventLoop?.abort();
   wakeEventPoll?.();
   api?.close();
-  catalog = catalogLoading = history = report = selectedRow = importPreview = undefined;
+  catalog = catalogLoading = history = report = selectedRow = importPreview = loanAvailability = undefined;
+  homeCatalogRequested = false;
   filter = {};
   historyScope = '';
   historyOffset = 0;
@@ -686,8 +768,8 @@ async function activateConnection(client, current, restoreRoute = false) {
   rfidObserved = false;
   latestWorkflowScan = undefined;
   eventLoop = new AbortController();
-  if (restoreRoute) await act(() => showRoute(page));
-  else if (page === 'home') render();
+  if (restoreRoute) await act(async () => { await loadHomeCatalog(client); await showRoute(page); });
+  else if (page === 'home') { await loadHomeCatalog(client); render(); }
   else await navigate('home');
   if (api === client) {
     status('connected');
@@ -973,22 +1055,7 @@ function connection() {
       ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
       element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
     ),
-    setupLink(),
-    button('backup',() => navigate('backup'),'secondary'),
-    button('disconnect', async () => {
-      const saved = savedOperator();
-      if (saved?.auto) {
-        const {endpoint,credential} = saved;
-        localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
-      }
-      await cancelCapture();
-      eventLoop?.abort(); wakeEventPoll?.(); api.close(); catalogLoading = undefined;
-      api = state = catalog = history = report = selectedRow = undefined;
-      sessionRecovery = undefined;
-      latestWorkflowScan = undefined; reachable = false;
-      filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
-      flash.hidden = true; render();
-    },'secondary'));
+    setupLink(),connectionActions());
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
   return panel(setup(),installationControls(),profileControls(),savedProfileControls(),setupLink(),
     connectionAdvanced(element('p',t('hint'),'muted'),form([
@@ -1005,6 +1072,170 @@ function connection() {
       }
     })));
 }
+function connectionActions() {
+  const actions = element('div',undefined,'actions session-actions');
+  actions.append(button('backup',() => navigate('backup'),'secondary'),button('disconnect', async () => {
+      const saved = savedOperator();
+      if (saved?.auto) {
+        const {endpoint,credential} = saved;
+        localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
+      }
+      await cancelCapture();
+      eventLoop?.abort(); wakeEventPoll?.(); api.close(); catalogLoading = undefined;
+      api = state = catalog = history = report = selectedRow = loanAvailability = undefined;
+      homeCatalogRequested = false;
+      sessionRecovery = undefined;
+      latestWorkflowScan = undefined; reachable = false;
+      filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
+      flash.hidden = true; render();
+    },'secondary'));
+  return actions;
+}
+function chooseCategory(value) {
+  if (!options('categories').some(([id]) => id === value)) return;
+  lastCategory = value;
+  localStorage.setItem(lastCategoryKey,value);
+}
+
+function attendanceCounts(inCount,outCount) {
+  const counts = element('div',undefined,'actions attendance-counts');
+  for (const [key,count] of [['check-in',inCount],['check-out',outCount]]) {
+    const metric = element('span',undefined,'count-icon');
+    metric.append(uiIcon(key),element('span',t(key === 'check-in' ? 'checkIn' : 'checkOut')+' · '+(count ?? '—')));
+    counts.append(metric);
+  }
+  return counts;
+}
+
+function scanFeedback(scan) {
+  if (!scan) return document.createDocumentFragment();
+  const tone = scan.error ? 'problem' : scan.pending ? 'waiting' : 'ready';
+  const result = element('div',undefined,'scan-feedback '+tone);
+  result.setAttribute('role','status');
+  result.append(uiIcon('rfid'),element('strong',t(scan.error ? 'scanFailed' : scan.pending ?
+    'scanPending' : scan.saved ? 'scanSaved' : 'scanOk')));
+  if (scan.error) result.append(element('span',errorText(scan.error),'scan-name'));
+  else {
+    const names = [scan.personId && displayName('people',scan.personId),
+      scan.itemId && displayName('items',scan.itemId)].filter(Boolean);
+    if (names.length) result.append(element('span',names.join(' / '),'scan-name'));
+  }
+  return result;
+}
+
+async function showLoanDetails(item) {
+  if (!reachable) throw new Error('CONNECTION_FAILED');
+  const client = api;
+  const loan = await client.request('loan?'+new URLSearchParams({itemId:item.id}));
+  if (client !== api || page !== 'loans') return;
+  const dialog = element('dialog',undefined,'leave-dialog loan-detail');
+  const heading = element('h2',rowName(item));
+  heading.id = 'loan-detail-title';
+  dialog.setAttribute('aria-labelledby',heading.id);
+  const close = element('button',t('closeDetails'),'secondary');
+  close.type = 'button';
+  close.addEventListener('click',() => dialog.close());
+  dialog.addEventListener('close',() => dialog.remove(),{once:true});
+  dialog.append(heading,element('p',t('equipmentLoaned')),
+    element('p',t('borrowerName')+' · '+(loan.personId ? displayName('people',loan.personId) : t('healthUnknown'))),
+    element('p',t('approver')+' · '+(loan.teacherId ? displayName('people',loan.teacherId) : t('approverUnknown'))),
+    element('p',t('borrowedAt')+' · '+(knownDate(loan.at) ? prettyDate(loan.at) : t('healthUnknown'))),close);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+const equipmentTones = {equipmentAvailable:'ready',equipmentLoaned:'problem',equipmentDamaged:'waiting',
+  equipmentUnknown:'unknown', inventoryFound:'ready',inventoryMissing:'problem'};
+const equipmentPageSize = 48;
+
+function equipmentTile(item,key,canOpen,loaned) {
+  const card = canOpen ? button('equipmentLoaned',() => showLoanDetails(item),'equipment-tile') :
+    element('div',undefined,'equipment-tile');
+  const mark = element('span',undefined,'health-dot '+equipmentTones[key]);
+  mark.setAttribute('aria-hidden','true');
+  card.replaceChildren(uiIcon('equipment'),element('strong',rowName(item) ?? item.id),
+    mark,element('span',t(key)+(loaned && key === 'equipmentDamaged' ? ' · '+t('equipmentLoaned') : '')));
+  return card;
+}
+
+function equipmentBoard(kind,category,session) {
+  const board = element('section',undefined,'equipment-board');
+  const results = element('div');
+  if (kind === 'loans') {
+    const search = input('equipmentSearch','equipmentSearch',equipmentQuery,'search',true);
+    const field = search.querySelector('input');
+    field.dataset.equipmentSearch = '';
+    field.addEventListener('input',() => {
+      equipmentQuery = field.value;
+      equipmentPage.loans = 0;
+      draw();
+    });
+    board.append(element('h2',t('equipmentStatus')),search);
+  }
+  board.append(results);
+  function draw() {
+    const live = reachable && !sessionRecovery;
+    const snapshot = live && loanAvailability && loanAvailability.revision === state?.loanRevision ? loanAvailability.ids : undefined;
+    const inventory = kind === 'inventory';
+    const expected = inventory ? session?.expected ?? [] : undefined;
+    const missing = new Set(session?.missing);
+    const items = inventory ? expected.map(id => catalogRow('items',id) ?? {id}) :
+      (catalog?.items ?? []).filter(row => row.categoryId === category() && row.active !== false && !row.deleted);
+    const totals = new Map((inventory ? ['inventoryFound','inventoryMissing','equipmentUnknown'] :
+      ['equipmentAvailable','equipmentLoaned','equipmentDamaged','equipmentUnknown']).map(key => [key,0]));
+    const search = equipmentQuery.trim().toLocaleLowerCase();
+    const visible = [];
+    for (const item of items) {
+      const loaned = snapshot?.has(item.id);
+      const key = inventory ? (!live || !Array.isArray(session?.missing) ? 'equipmentUnknown' :
+        missing.has(item.id) ? 'inventoryMissing' : 'inventoryFound') :
+        !live ? 'equipmentUnknown' : item.condition === 'damaged' ? 'equipmentDamaged' :
+          loaned ? 'equipmentLoaned' : snapshot && item.condition === 'ok' ? 'equipmentAvailable' : 'equipmentUnknown';
+      totals.set(key,totals.get(key)+1);
+      if (inventory || !search || [item.id,item.name,item.nameEn].some(value => value?.toLocaleLowerCase().includes(search))) {
+        visible.push({item,key,loaned});
+      }
+    }
+    const summary = element('div',undefined,'actions equipment-summary');
+    if (inventory) {
+      const found = live && Array.isArray(session?.missing) ? totals.get('inventoryFound') : undefined;
+      const percent = found === undefined ? undefined : items.length ? Math.round(100*found/items.length) : 0;
+      summary.append(element('strong',t('found')+' · '+(found ?? '—')+' / '+items.length+' · '+(percent === undefined ? '—' : percent+'%')));
+      const progress = element('progress');
+      progress.max = items.length || 1;
+      if (found !== undefined) progress.value = found;
+      progress.setAttribute('aria-label',t('inventoryProgress'));
+      summary.append(progress);
+    } else {
+      for (const [key,count] of totals) summary.append(element('span',t(key)+' · '+count));
+      if (live && !snapshot && Number.isSafeInteger(state?.loanRevision)) summary.append(button('refreshEquipment',async () => {
+        const client = api;
+        const records = await client.request('catalog');
+        if (client === api) { useCatalog(records); draw(); }
+      },'secondary'));
+    }
+    const grid = element('div',undefined,'equipment-grid');
+    const offset = Math.min(equipmentPage[kind],Math.max(0,Math.floor((visible.length-1)/equipmentPageSize)*equipmentPageSize));
+    equipmentPage[kind] = offset;
+    for (const {item,key,loaned} of visible.slice(offset,offset+equipmentPageSize)) {
+      grid.append(equipmentTile(item,key,Boolean(loaned),loaned));
+    }
+    const paging = element('div',undefined,'actions equipment-paging');
+    const pagingButton = (label,next) => {
+      const control = element('button',t(label),'secondary');
+      control.type = 'button';
+      control.addEventListener('click',() => { equipmentPage[kind] = next; draw(); });
+      return control;
+    };
+    if (offset) paging.append(pagingButton('previousItems',offset-equipmentPageSize));
+    if (offset+equipmentPageSize < visible.length) paging.append(pagingButton('nextItems',offset+equipmentPageSize));
+    results.replaceChildren(summary,visible.length ? grid : empty(),paging);
+  }
+  redrawEquipment = draw;
+  draw();
+  return board;
+}
+
 function workflows(kind) {
   const session = state.session;
   if (session && session.kind !== kind) {
@@ -1013,25 +1244,32 @@ function workflows(kind) {
   }
   const scan = latestWorkflowScan?.kind === kind && (!session || latestWorkflowScan.id === session.id)
     ? latestWorkflowScan : undefined;
-  const scannedNames = [scan?.personId && displayName('people',scan.personId),
-    scan?.itemId && displayName('items',scan.itemId)].filter(Boolean);
-  const latest = element('p',scannedNames.length ? t('latestScan')+' · '+scannedNames.join(' / ') : '');
-  latest.hidden = !scannedNames.length;
+  const latest = scanFeedback(scan);
   if (!session) {
+    const categories = options('categories');
+    const categoryField = kind === 'attendance' ? undefined : select('categoryId','category',categories,
+      categories.some(([id]) => id === lastCategory) ? lastCategory : categories[0]?.[0]);
     const fields = kind === 'attendance'
       ? [select('subjectId','subject',options('subjects')),select('action','action',choices(['in','out'])),
           input('occurrence','occurrence'),input('startsAt','starts','','datetime-local')]
-      : [select('categoryId','category',options('categories'))];
+      : [categoryField];
     if (kind === 'loans') fields.push(select('mode','borrower',choices(['teacher','student'])),
       select('action','action',choices(['borrow','return'])));
     const prepare = form(fields,'prepare',data => {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
+      if (value.categoryId) chooseCategory(value.categoryId);
       return sessionAction('start',value);
     });
     prepare.dataset.sessionStart = '';
     prepare.querySelector('button[type="submit"]').dataset.sessionWrite = '';
-    return panel(latest,prepare);
+    const category = categoryField?.querySelector('select');
+    if (category) category.addEventListener('change',() => {
+      chooseCategory(category.value);
+      equipmentPage[kind] = 0;
+      redrawEquipment?.();
+    });
+    return panel(latest,prepare,...(kind === 'loans' ? [equipmentBoard('loans',() => category.value)] : []));
   }
   const awaiting = session.stage === 'await_teacher';
   const prompt = awaiting ? 'scanTeacher' : kind === 'attendance' ? 'scanStudents' :
@@ -1041,10 +1279,8 @@ function workflows(kind) {
     element('p',t('count')+' · '+(count ?? '—')),latest];
   if (session.teacherId) parts.push(element('p',t('teacher')+' · '+displayName('people',session.teacherId)));
   if (session.borrowerId) parts.push(element('p',t('borrowerName')+' · '+displayName('people',session.borrowerId)));
-  if (kind === 'inventory' && !awaiting) {
-    parts.push(element('p',t('found')+' · '+session.found+'   /   '+t('missing')+' · '+session.missing.length));
-    if (session.missing.length) parts.push(element('p',session.missing.map(id => displayName('items',id)).join(', ')));
-  }
+  if (kind === 'attendance') parts.push(attendanceCounts(session.action === 'in' ? count : undefined,
+    session.action === 'out' ? count : undefined));
   if (!awaiting && (kind === 'attendance' || session.mode === 'student')) parts.push(element('p',t('closeWithTeacher'),'muted'));
   if (session.pendingItemId) parts.push(element('p',displayName('items',session.pendingItemId)));
   const loanAuthority = state.device.loanAuthority == null || state.device.loanAuthority === state.device.id;
@@ -1071,7 +1307,7 @@ function workflows(kind) {
     const simulate = form([input('uid','uid')],'scan',async data => {
       if (sessionRecovery) return false;
       const result = await api.request('sim/scan',{uid:data.get('uid')});
-      if (result.closed?.teacherId) latestWorkflowScan = {id:session.id,kind,personId:result.closed.teacherId};
+      if (result.closed?.teacherId) latestWorkflowScan = {id:session.id,kind,personId:result.closed.teacherId,saved:true};
       await refresh(); render();
       if (result.transactionId) status('saved');
       else screen.querySelector('[name=uid]')?.focus();
@@ -1079,6 +1315,8 @@ function workflows(kind) {
     simulate.querySelector('button[type="submit"]').dataset.sessionWrite = '';
     parts.push(element('h2',t('demo')),simulate);
   }
+  if (kind === 'inventory') parts.push(equipmentBoard('inventory',null,session));
+  if (kind === 'loans') parts.push(equipmentBoard('loans',() => session.categoryId));
   return panel(...parts);
 }
 let capture;
@@ -1274,20 +1512,21 @@ function reportView() {
   });
   const rows = (report?.attendance ?? []).flatMap(round => [
     ...round.present.map(row => [round.subjectName,round.occurrence,row.name,row.late ? t('late') : t('present'),
-      prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : (row.durationSeconds / 60).toFixed(1)]),
-    ...round.absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—']),
+      prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : (row.durationSeconds / 60).toFixed(1),round.roundId ?? '—']),
+    ...round.absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—',round.roundId ?? '—']),
   ]);
-  const exportRows = [[...['type','subject','reportOccurrence','name','recordStatus','checkIn','checkOut','minutes'].map(t)],
+  const exportRows = [[...['type','subject','reportOccurrence','name','recordStatus','checkIn','checkOut','minutes','reportRoundId'].map(t)],
     ...rows.map(row => [t('attendance'),...row]),
     ...(report?.unmatchedExits ?? []).map(row => [t('unmatched'),displayName('subjects',row.subjectId),row.occurrence,
-      displayName('people',row.personId),'—','—',prettyDate(row.at),'—']),
+      displayName('people',row.personId),'—','—',prettyDate(row.at),'—',row.roundId ?? '—']),
     ...(report?.activityHours ?? []).map(row => [t('hours'),'—','—',displayName('people',row.personId),
-      '—','—','—',row.hours.toFixed(2)]),
+      '—','—','—',row.hours.toFixed(2),'—']),
   ];
   const exports = element('div',undefined,'actions');
   exports.append(button('exportXlsx',() => download(workbook(exportRows),'campus-rfid-report.xlsx',xlsxType),'secondary'),
     button('exportPdf',async () => download(await reportPdf(t('reports'),exportRows),'campus-rfid-report.pdf','application/pdf'),'secondary'));
-  return panel(filters,exports,table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],rows),
+  return panel(filters,attendanceCounts(report?.checkInCount,report?.checkOutCount),exports,
+    table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],rows.map(row => row.slice(0,-1))),
     element('h2',t('unmatched')),table(['subject','occurrence','name','checkOut'],(report?.unmatchedExits ?? []).map(row => [
       displayName('subjects',row.subjectId),row.occurrence,displayName('people',row.personId),prettyDate(row.at),
     ])),
@@ -1298,10 +1537,14 @@ function reportView() {
 function backup() {
   const counts = element('div',undefined,'metrics');
   counts.append(element('p',t('pending')+' · '+state.sync.pending),element('p',t('acknowledged')+' · '+state.sync.acknowledged));
-  return panel(counts,button('retry',async () => {
+  return panel(counts,backupTimestamp(),button('retry',async () => {
     const result = await api.request('sync/retry',{}); await refresh(); render();
     status(result.error ?? (result.pending ? 'BACKUP_PENDING' : 'acknowledged'),Boolean(result.error || result.pending));
   }));
+}
+function backupTimestamp() {
+  const last = state?.sync?.lastAcknowledgedAt;
+  return element('p',t('lastBackup')+' · '+(knownDate(last) ? prettyDate(last) : t('timeUnknown')),'muted');
 }
 function decoratedButton(key, label, run, style, iconStyle) {
   const out = button(key,run,style);
@@ -1360,16 +1603,37 @@ function home() {
   const body = element('div');
   const tiles = element('div',undefined,'tiles');
   for (const key of modules) tiles.append(decoratedButton(key,key,() => navigate(key),'tile '+key,'module-icon'));
-  body.append(banner,deviceHealth(),tiles);
-  if (!api) return body;
+  body.append(banner,deviceHealth());
+  if (state?.session) {
+    const session = state.session;
+    const responsible = element('p',undefined,'count-icon');
+    const teacher = reachable && session.teacherId ? rowName(catalogRow('people',session.teacherId)) : undefined;
+    responsible.append(uiIcon('teacher'),element('span',t('teacher')+' · '+(teacher ?? t('healthUnknown'))));
+    const resume = decoratedButton(session.kind,'resumeRound',() => navigate(session.kind),'secondary','button-icon');
+    const kind = t(session.kind)+(session.action ? ' · '+t(session.action) : '');
+    body.append(panel(element('h2',t('activeRound')+' · '+kind),responsible,
+      element('p',t('count')+' · '+(reachable ? session.recordCount ?? session.records?.length ?? '—' : '—')),resume));
+  }
+  body.append(tiles);
+  if (!api) { body.append(backupTimestamp()); return body; }
   const counts = element('div',undefined,'summary-grid');
   counts.append(stat(state.outstandingLoans ?? 0,'outstanding'),
     stat(state.sync.pending,'pending'),stat(state.sync.acknowledged,'acknowledged'));
   if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount'));
-  body.append(panel(element('h2',t('deviceSummary')),counts,button('backup',() => navigate('backup'),'secondary')));
+  body.append(panel(element('h2',t('deviceSummary')),counts,backupTimestamp(),button('backup',() => navigate('backup'),'secondary')));
   return body;
 }
+function updateWorkConnection() {
+  const mark = document.querySelector('#work-connection');
+  if (!mark) return;
+  mark.textContent = t(pendingReconnect || profileSwitching ? 'reconnecting' : reachable ? 'connected' :
+    api ? 'connectionStale' : 'offlineDevice');
+  mark.classList.toggle('stale',!reachable);
+}
 function render() {
+  const activeSearch = document.activeElement?.hasAttribute('data-equipment-search') ? document.activeElement : null;
+  const selection = activeSearch && [activeSearch.selectionStart,activeSearch.selectionEnd];
+  redrawEquipment = undefined;
   document.documentElement.lang = language;
   document.querySelector('#language').textContent = language === 'th' ? 'English' : 'ไทย';
   const role = document.querySelector('#current-role');
@@ -1400,15 +1664,24 @@ function render() {
     arrow.setAttribute('aria-hidden','true');
     back.append(arrow,element('span',t('back')));
     back.addEventListener('click',event => { if (event.detail <= 1) backWithinApp(); });
-    title.append(back,heading);
+    const connectionMark = element('span',undefined,'work-connection');
+    connectionMark.id = 'work-connection';
+    connectionMark.setAttribute('role','status');
+    title.append(back,heading,connectionMark);
     screen.replaceChildren(title,body);
   }
   updateSessionRecovery();
+  updateWorkConnection();
+  if (selection) {
+    const search = screen.querySelector('[data-equipment-search]');
+    search?.focus({preventScroll:true});
+    search?.setSelectionRange(...selection);
+  }
 }
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th';
   localStorage.setItem('campus-language',language);
-  if (!flash.hidden) flash.textContent = t(flash.dataset.message);
+  if (!flash.hidden) flash.textContent = flash.classList.contains('error') ? errorText(flash.dataset.message) : t(flash.dataset.message);
   render();
 });
 document.addEventListener('visibilitychange',() => {

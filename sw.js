@@ -1,7 +1,8 @@
-const cacheName = 'campus-shell-v17';
+const cacheName = 'campus-shell-v18';
 const shell = ['./','./index.html','./styles.css','./app.js','./setup.js','./transport.js','./i18n.js','./files.js','./fflate.js','./jsQR.js','./profile.js','./qr-camera.js',
   './manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png',
-  './ui-attendance.png','./ui-loans.png','./ui-inventory.png','./ui-registry.png','./ui-home.png','./ui-history.png','./ui-reports.png','./ui-settings.png','./ui-rfid.png','./ui-confirm.png','./ui-esp32.png','./ui-wifi.png','./ui-qr.png','./ui-backup.png','./ui-xlsx.png','./ui-pdf.png'];
+  './ui-attendance.png','./ui-loans.png','./ui-inventory.png','./ui-registry.png','./ui-home.png','./ui-history.png','./ui-reports.png','./ui-settings.png','./ui-rfid.png','./ui-confirm.png','./ui-esp32.png','./ui-wifi.png','./ui-qr.png','./ui-backup.png','./ui-xlsx.png','./ui-pdf.png',
+  './ui-teacher.png','./ui-equipment.png','./ui-check-in.png','./ui-check-out.png'];
 const allowed = new Set(shell.map(file => new URL(file,self.registration.scope).href));
 const index = new URL('./index.html',self.registration.scope).href;
 self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache =>
