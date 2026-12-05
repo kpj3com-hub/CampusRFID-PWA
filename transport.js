@@ -1,4 +1,9 @@
-export class ApiError extends Error {}
+export class ApiError extends Error {
+  constructor(code,httpStatus) {
+    super(code);
+    this.httpStatus = httpStatus;
+  }
+}
 export class HttpTransport {
   #lifetime = new AbortController();
   constructor(endpoint, credential, fetcher = globalThis.fetch.bind(globalThis)) {
@@ -18,13 +23,21 @@ export class HttpTransport {
   }
 
   async request(route, value, signal) {
+    const writing = value !== undefined;
+    if (writing) {
+      const blocked = this.mutationBlock?.();
+      if (blocked) throw new ApiError(blocked);
+    }
     const controller = new AbortController();
     const lifetime = this.#lifetime.signal;
     const cancel = () => controller.abort();
-    const timeout = setTimeout(cancel,route === 'status' ? 12000 : 20000);
+    const timeout = setTimeout(cancel,route.split('?')[0] === 'status' ? 12000 : 20000);
     const headers = {};
     if (this.credential !== undefined) headers.Authorization = `Bearer ${this.credential}`;
     if (value !== undefined) headers['Content-Type'] = 'application/json';
+    if (value !== undefined && this.dataEpoch && /^(?:session|registry|rfid\/capture)\//.test(route)) {
+      value = {...value,dataEpoch:this.dataEpoch};
+    }
     try {
       if (lifetime.aborted || signal?.aborted) throw new ApiError('CONNECTION_FAILED');
       lifetime.addEventListener('abort',cancel,{once:true});
@@ -34,10 +47,12 @@ export class HttpTransport {
         body:value === undefined ? undefined : JSON.stringify(value),
         credentials:'omit', redirect:'error', cache:'no-store', signal:controller.signal,
       });
-      if (response.status === 431) throw new ApiError('HTTP_431');
+      if (response.status === 431) throw new ApiError('HTTP_431',431);
       if (!response.ok) {
         const data = await response.json().catch(() => null);
-        throw new ApiError(data?.error || (response.status === 401 ? 'UNAUTHORIZED' : 'CONNECTION_FAILED'));
+        const fallback = {401:'UNAUTHORIZED',403:'PERMISSION_DENIED',404:'NOT_FOUND',
+          409:'DEVICE_CONFLICT',503:'STORAGE_UNAVAILABLE',507:'STORAGE_FULL'};
+        throw new ApiError(data?.error || fallback[response.status] || 'CONNECTION_FAILED',response.status);
       }
       return await response.json();
     } catch (error) {

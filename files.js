@@ -28,6 +28,16 @@ export function workbook(rows) {
   return zipSync(Object.fromEntries(Object.entries(files).map(([name,value]) => [name,strToU8(value)])));
 }
 
+export function csv(rows) {
+  const quoted = value => {
+    const text = String(value ?? '');
+    // Preserve untrusted spreadsheet text when the CSV is opened directly in Excel.
+    const safe = /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text) ? "'"+text : text;
+    return '"'+safe.replaceAll('"','""')+'"';
+  };
+  return '\uFEFF'+rows.map(row => row.map(quoted).join(',')).join('\r\n')+'\r\n';
+}
+
 export function template(entity) {
   return workbook([columns[entity]]);
 }

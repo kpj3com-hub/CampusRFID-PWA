@@ -1,9 +1,13 @@
-import {HttpTransport} from './transport.js';
+import {HttpTransport} from './transport.js?v25';
+import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v25';
+import {menuIcon,takeIcon,flyIcon,stopIconFlight} from './menu-ui.js?v25';
+import {forgetReportSnapshot,loadClientReport} from './report-data.js';
 import {parseProfile,verifyProfile,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
-import {copy} from './i18n.js';
-import {download,importWorkbook,reportPdf,template,workbook} from './files.js';
+import {copy} from './i18n.js?v25';
+import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js';
+import {kicecReference} from './academic-reference.js';
 
 const pages = ['home','history','reports','connection'];
 const modules = ['attendance','loans','inventory','registry'];
@@ -24,10 +28,15 @@ let traversal;
 let leaving = false;
 let leaveTimer;
 let exitDialog;
+let routeRead;
+let routeFlight;
+let homeOrigin;
+const dock = ['home','history','reports','connection'];
+let resetRecovery;
 const editedForms = new WeakSet();
 const actionIcons = {
   scanQr:'qr', setupScan:'qr', connect:'esp32', setupStart:'wifi', backup:'backup',
-  enrolScanCard:'rfid', enrolScanTag:'rfid', confirm:'confirm', saveLoan:'confirm',
+  enrolScanCard:'rfid', enrolScanTag:'rfid', confirm:'confirm', confirmLocal:'confirm', saveLoan:'confirm', saveLoanLocal:'confirm',
   exportXlsx:'xlsx', downloadTemplate:'xlsx', exportPdf:'pdf',
 };
 let language = localStorage.getItem('campus-language') === 'en' ? 'en' : 'th';
@@ -42,7 +51,14 @@ const legacyProfileKey = 'campus-encrypted-profile';
 let pendingReconnect;
 let state;
 let sessionRecovery;
+let lastLocalSave;
+let launchRetry;
+let registryUncertain;
+let lastRegistryVerified;
+let historyType = "attendance";
 let reachable = false;
+let reconnectProbe = false;
+let epochUnverified = false;
 let rfidObserved = false;
 let latestWorkflowScan;
 let wakeEventPoll;
@@ -60,6 +76,9 @@ const catalogPages = new Set(['attendance','loans','inventory','registry','histo
 let eventLoop;
 let entity = 'subjects';
 let selectedRow;
+let guidedSection = 'courses';
+let guidedMode;
+let personEnrolTarget;
 let report;
 let history;
 let filter = {};
@@ -88,6 +107,10 @@ function catalogRow(entity,id) {
 }
 const displayName = (entity, id) => rowName(catalogRow(entity,id)) ?? id;
 const errorText = code => t(Object.hasOwn(copy,code) ? code : 'deviceCommandError');
+function errorDetail(code,httpStatus) {
+  const suffix = Number.isInteger(httpStatus) ? ' · HTTP '+httpStatus : '';
+  return /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? errorText(code)+' ('+code+suffix+')' : errorText(code);
+}
 const knownDate = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 const prettyDate = value => value ? new Date(value).toLocaleString(language === 'th' ? 'th-TH' : 'en-GB') : '—';
 
@@ -102,9 +125,11 @@ function panel(...children) {
   out.append(...children);
   return out;
 }
-function status(message, error = false) {
+function status(message, error = false, httpStatus) {
   flash.dataset.message = message === 'CONNECTION_FAILED' && !navigator.onLine ? 'WIFI_UNAVAILABLE' : message;
-  flash.textContent = error ? errorText(flash.dataset.message) : t(flash.dataset.message);
+  const code = flash.dataset.message;
+  flash.textContent = error ? errorDetail(code,httpStatus) : t(code);
+  flash.dataset.httpStatus = Number.isInteger(httpStatus) ? String(httpStatus) : '';
   flash.classList.toggle('error',error);
   flash.hidden = false;
 }
@@ -144,7 +169,12 @@ async function act(run) {
     await run();
   } catch (err) {
     failure = err.message;
-    status(failure,true);
+    if (failure === 'DATA_EPOCH_CHANGED' && api) {
+      epochUnverified = true;
+      await refresh().catch(() => {});
+      updateWorkConnection();
+    }
+    status(failure,true,err.httpStatus);
   } finally {
     foregroundRequests--;
     updateLeaveDialog(failure);
@@ -152,6 +182,8 @@ async function act(run) {
 }
 
 function uiIcon(name, css = 'button-icon') {
+  const vector = menuIcon(name,css);
+  if (vector) return vector;
   const icon = element('img',undefined,css);
   icon.src = './ui-'+name+'.png';
   icon.alt = '';
@@ -165,7 +197,10 @@ function button(key, run, cls) {
   out.type = 'button';
   out.addEventListener('click', async () => {
     out.disabled = true;
-    try { await act(run); } finally { out.disabled = out.hasAttribute('data-session-write') && Boolean(sessionRecovery); }
+    try { await act(run); } finally {
+      out.disabled = out.hasAttribute('data-session-write') && Boolean(sessionRecovery);
+      if (out.hasAttribute('data-manual-backup-start')) updateBackupEvidence();
+    }
   });
   return out;
 }
@@ -251,11 +286,42 @@ function table(headers, rows) {
 }
 
 async function refresh(client = api, reloadCatalog = false, signal) {
-  const current = await client.request('status',undefined,signal);
+  const current = await client.request(lastLocalSave ? 'status?compact=1&backupId='+encodeURIComponent(lastLocalSave) : 'status?compact=1',undefined,signal);
   if (signal?.aborted || client !== api) return;
   if (current?.role !== state.role || !Object.hasOwn(current,'session')) throw new Error('PROFILE_MISMATCH');
   const records = reloadCatalog ? await client.request('catalog',undefined,signal) : catalog;
-  if (!signal?.aborted && client === api) { state = current; if (reloadCatalog) useCatalog(records); return current; }
+  if (!signal?.aborted && client === api) {
+    const changed = acceptStatus(client,current);
+    if (reloadCatalog) useCatalog(records);
+    if (changed) render();
+    return current;
+  }
+}
+
+function acceptStatus(client,current) {
+  const epoch = current.registryEpoch;
+  const changed = isRegistryEpoch(epoch) && epoch !== client.dataEpoch;
+  if (changed) {
+    routeRead?.abort();
+    forgetReportSnapshot(client);
+    catalog = catalogLoading = history = report = selectedRow = importPreview = loanAvailability = undefined;
+    lastLocalSave = lastRegistryVerified = registryUncertain = sessionRecovery = latestWorkflowScan = capture = undefined;
+    ++viewRequest;
+    homeCatalogRequested = false;
+    historyScope = '';
+    historyOffset = 0;
+    equipmentQuery = '';
+    filter = {};
+    reportPage = 0;
+    guidedMode = personEnrolTarget = undefined;
+    for (const dialog of document.querySelectorAll('dialog[open]:not([data-reset-writing])')) dialog.close();
+  }
+  state = current;
+  if (isRegistryEpoch(epoch)) client.dataEpoch = epoch;
+  const mode = readerCompatibility(current);
+  if (mode === 'compatible' || mode === 'legacy') epochUnverified = false;
+  updateWorkConnection();
+  return changed;
 }
 
 function updateSessionRecovery() {
@@ -316,11 +382,15 @@ async function sessionAction(action, data) {
   try {
     const reply = await client.request('session/'+action,data);
     if (client === api && reply?.loanChange) applyLoanChange(reply.loanChange);
+    if (client === api) {
+      if (reply?.transactionId) lastLocalSave = reply.transactionId;
+      else if (action === 'start' || reply?.returnRecorded === true) lastLocalSave = undefined;
+    }
     if (action === 'cancel') message = reply?.cancelled === true ? 'roundCancelled' : 'sessionResultUnknown';
-    else if (action === 'confirm') message = reply?.transactionId ? 'saved' : 'sessionResultUnknown';
+    else if (action === 'confirm') message = reply?.transactionId || reply?.returnRecorded === true ? 'saved' : 'sessionResultUnknown';
     else if (!reply?.id) message = 'sessionResultUnknown';
   } catch (error) {
-    if (['SESSION_EXISTS','CANNOT_CANCEL'].includes(error.message)) message = error.message;
+    if (['SESSION_EXISTS','CANNOT_CANCEL','ITEM_REQUIRED','INVALID_RETURN_CONDITION'].includes(error.message)) message = error.message;
     else if (['CONNECTION_FAILED','NO_ACTIVE_SESSION'].includes(error.message)) message = 'sessionResultUnknown';
     else throw error;
   }
@@ -333,7 +403,7 @@ async function sessionAction(action, data) {
 async function loadReport(client,filters,signal) {
   const merged = {attendance:[],unmatchedExits:[],activityHours:[]};
   const rounds = new Map();
-  const query = new URLSearchParams(filters);
+  const query = new URLSearchParams(Object.entries(filters).filter(([key]) => key === "year" || key === "term"));
   let revision, offset = 0;
   for (;;) {
     query.set('offset',String(offset));
@@ -358,12 +428,13 @@ async function loadReport(client,filters,signal) {
   return merged;
 }
 let viewRequest = 0;
+let reportPage = 0;
 async function updateView(signal) {
   const client = api;
   const requestedPage = page;
   const request = ++viewRequest;
   if (requestedPage === 'history') {
-    const query = new URLSearchParams({offset:String(historyOffset)});
+    const query = new URLSearchParams({offset:String(historyOffset),kind:historyType});
     if (historyScope) {
       const [key,value] = historyScope.split(':');
       query.set(key,value);
@@ -373,9 +444,14 @@ async function updateView(signal) {
     history = rows;
   }
   if (requestedPage === 'reports') {
-    const rows = await loadReport(client,filter,signal);
+    const currentFilter = filter;
+    const thin = state?.capabilities?.includes('report-data');
+    const loaded = thin ? await loadClientReport(client,catalog,{
+      year:Number(currentFilter.year),term:Number(currentFilter.term),
+    },signal) : {result:await loadReport(client,currentFilter,signal)};
     if (signal?.aborted || client !== api || requestedPage !== page || request !== viewRequest) return;
-    report = rows;
+    if (loaded.catalog && loaded.catalog !== catalog) useCatalog(loaded.catalog);
+    report = loaded.result;
   }
   render();
 }
@@ -501,8 +577,9 @@ function onBackOrForward(event) {
   if (dialog || foregroundRequests || entry.route === 'exit' || hasDraft()) {
     const restoreDepth = currentRoute.depth;
     traverse(restoreDepth,() => {
-      if (dialog) dialog.close();
-      else if (entry.route === 'exit') showLeaveDialog(leaveApp,true);
+      if (dialog) {
+        if (!dialog.hasAttribute('data-reset-writing')) dialog.close();
+      } else if (entry.route === 'exit') showLeaveDialog(leaveApp,true);
       else if (hasDraft()) showLeaveDialog(() => {
         traverse(entry.depth,() => applyHistoryRoute(entry));
       },false);
@@ -515,12 +592,12 @@ function onBackOrForward(event) {
 function applyHistoryRoute(entry, cancelLocalCapture = false) {
   importPreview = undefined;
   currentRoute = entry;
-  void act(() => showRoute(entry.route,cancelLocalCapture));
+  void showRoute(entry.route,cancelLocalCapture);
 }
 
 function backWithinApp() {
   const dialog = document.querySelector('dialog[open]');
-  if (dialog) { dialog.close(); return; }
+  if (dialog) { if (!dialog.hasAttribute('data-reset-writing')) dialog.close(); return; }
   if (page === 'home' || traversal || leaving || foregroundRequests) return;
   const entry = routeEntry(browserHistory.state);
   const parent = subRoutes.has(page) && currentRoute.depth === 3
@@ -538,8 +615,12 @@ function backWithinApp() {
   } else fallback();
 }
 
-async function navigate(next) {
+async function navigate(next,trigger) {
   if (traversal || next === page) return;
+  if (trigger && hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+  const source = trigger?.querySelector('.campus-icon');
+  routeFlight = next !== 'home' && source ? {next,from:takeIcon(source)} : undefined;
+  if (page === 'home' && next !== 'home' && trigger?.dataset.destination) homeOrigin = trigger.dataset.destination;
   armHistory();
   const depth = next === 'home' ? 1 : subRoutes.has(next) ? Math.min(currentRoute.depth + 1,3) : 2;
   const entry = {route:next,depth};
@@ -556,47 +637,69 @@ async function navigate(next) {
     return;
   }
   writeRoute(entry);
-  await showRoute(next,true);
+  void showRoute(next,true);
 }
 
 async function showRoute(next, cancelLocalCapture = false) {
+  stopIconFlight();
+  const from = next === 'home' && page === homeOrigin ?
+    takeIcon(screen.querySelector('.toolbar-icon')) : routeFlight?.next === next ? routeFlight.from : undefined;
+  routeFlight = undefined;
+  routeRead?.abort();
+  const pending = new AbortController();
+  routeRead = pending;
   const cancellation = cancelLocalCapture && capture && next !== 'registry' ? cancelCapture() : undefined;
   if (page === 'setup' && next !== 'setup') setupProfile = setupProof = setupVerification = undefined;
+  if (page === 'registry' && next !== 'registry') guidedMode = selectedRow = personEnrolTarget = undefined;
   flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
   render();
   window.scrollTo(0,0);
   screen.focus({preventScroll:true});
-  if (cancellation) await cancellation;
-  if (api && page === 'home' && state?.session && !catalog) {
-    await loadHomeCatalog(api);
-    if (page === 'home' && catalog) render();
+  if (from) {
+    const target = next === 'home' ? document.querySelector('.tile [data-route-icon="'+homeOrigin+'"]') ??
+      document.querySelector('[data-route-icon="'+homeOrigin+'"]') : screen.querySelector('.toolbar-icon');
+    flyIcon(from,target);
   }
-  if (api && catalogPages.has(page)) await showPageData();
+  try {
+    if (cancellation) await cancellation;
+    if (pending.signal.aborted) return;
+    if (api && next === 'home' && state?.session && !catalog) {
+      await loadHomeCatalog(api,pending.signal);
+      if (!pending.signal.aborted && catalog) render();
+    }
+    if (api && catalogPages.has(next)) await showPageData(pending.signal);
+  } catch (err) {
+    if (!pending.signal.aborted) status(err.message,true);
+  } finally {
+    if (routeRead === pending) routeRead = undefined;
+  }
 }
-async function showPageData() {
+async function showPageData(signal) {
   const client = api;
-  if (!client) return;
+  if (!client || (page === 'registry' && readerCompatibility(state) === 'incompatible')) return;
   if (!catalog) {
-    const loading = catalogLoading ?? client.request('catalog');
+    const loading = client.request('catalog',undefined,signal);
     catalogLoading = loading;
     render();
     try {
       const records = await loading;
-      if (api === client) useCatalog(records);
+      if (api === client && !signal?.aborted) useCatalog(records);
     } finally {
       if (catalogLoading === loading) catalogLoading = undefined;
-      if (api === client) render();
+      if (api === client && !signal?.aborted) render();
     }
   }
-  if (api === client && ['history','reports'].includes(page)) await updateView();
+  if (api === client && !signal?.aborted && ['history','reports'].includes(page)) await updateView(signal);
 }
 function pollingPaused() {
+  return foregroundRequests || routeRead || capture || document.hidden || !navigator.onLine;
+}
+function preserveEditing() {
   const editing = document.activeElement;
-  return foregroundRequests || capture || document.hidden || (hasDraft() && !hasSessionDraft()) ||
-    (screen.contains(editing) && editing.matches('input, select, textarea') &&
-      (['registry','connection','setup'].includes(page) || (editing.name === 'uid' && editing.value !== '')));
+  return hasDraft() || (screen.contains(editing) && editing.matches('input, select, textarea') &&
+    ['registry','connection','setup'].includes(page));
 }
 function waitForEventPoll(ms) {
   return new Promise(resolve => {
@@ -610,6 +713,11 @@ function waitForEventPoll(ms) {
   });
 }
 function useCatalog(records) {
+  if (state?.epochRequired && readerCompatibility(state) === 'compatible' && records.registryEpoch !== api?.dataEpoch) {
+    epochUnverified = true;
+    updateWorkConnection();
+    throw new Error('DATA_EPOCH_CHANGED');
+  }
   catalog = records;
   if (Number.isSafeInteger(records?.loanRevision) && Array.isArray(records.loanedItemIds)) {
     if (!loanAvailability || records.loanRevision >= loanAvailability.revision) {
@@ -659,18 +767,46 @@ async function loadHomeCatalog(client,signal) {
 
 async function watch(client, connectionSignal) {
   let cursor = 0;
-  let initialized = false;
+  let initialized = false, misses = 0, catalogDirty = false;
   while (!connectionSignal.aborted && client === api) {
-    await waitForEventPoll(!reachable ? 3000 : state?.session ? 300 : 2000);
+    const interval = reachable ? state?.session ? 300 : page === 'backup' ? 2000 : 3000
+      : Math.min(12000,1000 * 2 ** Math.min(misses,4));
+    await waitForEventPoll(interval + Math.floor(Math.random()*(reachable && state?.session ? 25 : 300)));
     if (connectionSignal.aborted || client !== api) return;
     if (pollingPaused()) continue;
     await runBackground(async signal => {
       const stale = () => signal.aborted || connectionSignal.aborted || client !== api || pollingPaused();
+      reconnectProbe = !reachable;
+      if (reconnectProbe) updateWorkConnection();
       try {
-        const feed = await client.request('events?after=' + cursor + '&snapshot=1',undefined,signal);
+        const query = new URLSearchParams({after:cursor,snapshot:1,immediate:1,compact:1});
+        if (client.dataEpoch) query.set('epoch',client.dataEpoch);
+        if (lastLocalSave) query.set('backupId',lastLocalSave);
+        if (page === 'home' || page === 'backup') query.set('backup','1');
+        const feed = await client.request('events?'+query,undefined,signal);
         if (stale()) return;
+        if (feed.reset && feed.registryEpoch && feed.registryEpoch !== client.dataEpoch) {
+          await refresh(client,false,signal);
+          if (stale()) return;
+          reachable = true;
+          if (catalogPages.has(page) && !state.resetPending) await showPageData(signal);
+          else render();
+          cursor = feed.cursor;
+          initialized = true;
+          catalogDirty = false;
+          return;
+        }
         const recovering = !reachable;
+        reconnectProbe = false;
+        misses = 0;
+        const backupChanged = feed.sync && JSON.stringify(feed.sync) !== JSON.stringify(state.sync);
+        if (feed.sync) state.sync = feed.sync;
         if (!feed.events.length && !feed.reset) {
+          if (state.resetPending && !recovering) {
+            await refresh(client,false,signal);
+            if (stale()) return;
+            render();
+          }
           if (recovering) {
             const wasActive = state.session;
             await refresh(client,false,signal);
@@ -680,29 +816,49 @@ async function watch(client, connectionSignal) {
             updateWorkConnection();
             if (page === 'home') await loadHomeCatalog(client,signal);
             if (stale()) return;
-            if (page === 'home' || (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) render();
+            if (!preserveEditing() || (hasSessionDraft() && state.session)) render();
             else redrawEquipment?.();
           }
+          if (catalogDirty && catalog && !preserveEditing()) {
+            const records = await client.request('catalog',undefined,signal);
+            if (stale()) return;
+            useCatalog(records);
+            catalogDirty = false;
+            render();
+          }
+          if (backupChanged) updateBackupEvidence();
           cursor = feed.cursor;
           initialized = true;
           return;
         }
         const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
+        catalogDirty ||= changed;
+        const readCatalog = catalogDirty && Boolean(catalog) && !preserveEditing();
         const wasActive = state?.session;
         if (feed.snapshot) {
           if (feed.snapshot.role !== state.role) throw new Error('PROFILE_MISMATCH');
-          if (changed && catalog) {
+          acceptStatus(client,feed.snapshot);
+          if (readCatalog) {
             const records = await client.request('catalog',undefined,signal);
             if (stale()) return;
             useCatalog(records);
+            catalogDirty = false;
           }
-          state = feed.snapshot;
         } else {
-          await refresh(client,changed && Boolean(catalog),signal);
+          await refresh(client,readCatalog,signal);
+          if (readCatalog) catalogDirty = false;
           if (stale()) return;
         }
         reachable = true;
-        for (const event of feed.events) if (event.data) applyLoanChange(event.data);
+        if (feed.sync) state.sync = feed.sync;
+        for (const event of feed.events) {
+          if (event.data) applyLoanChange(event.data);
+          if (initialized && event.type === 'session.closed' && event.data?.transactionId &&
+              (event.data.id === wasActive?.id || event.data.id === latestWorkflowScan?.id)) {
+            lastLocalSave = event.data.transactionId;
+          }
+        }
+        updateBackupEvidence();
         await loadHomeCatalog(client,signal);
         if (stale()) return;
         updateWorkConnection();
@@ -719,8 +875,9 @@ async function watch(client, connectionSignal) {
           initialized = true;
           return;
         }
-        if (['home','connection','backup','history','reports'].includes(page) ||
-            (['attendance','loans','inventory'].includes(page) && (wasActive || state.session))) await updateView(signal);
+        if ((!preserveEditing() || (hasSessionDraft() && state.session)) &&
+            (['home','connection','backup','history','reports'].includes(page) ||
+             (['attendance','loans','inventory'].includes(page) && (wasActive || state.session)))) await updateView(signal);
         else redrawEquipment?.();
         if (!stale()) {
           cursor = feed.cursor;
@@ -728,11 +885,15 @@ async function watch(client, connectionSignal) {
         }
       } catch {
         if (stale()) return;
+        reconnectProbe = false;
+        ++misses;
         if (reachable) {
           reachable = false;
           if (page === 'home') render();
           else { updateWorkConnection(); redrawEquipment?.(); }
-        }
+        } else updateWorkConnection();
+      } finally {
+        if (client === api && reconnectProbe) { reconnectProbe = false; updateWorkConnection(); }
       }
     });
   }
@@ -753,6 +914,7 @@ function savedOperator() {
   return readRememberedOperator(localStorage.getItem(savedProfileKey));
 }
 async function activateConnection(client, current, restoreRoute = false) {
+  routeRead?.abort();
   eventLoop?.abort();
   wakeEventPoll?.();
   api?.close();
@@ -763,8 +925,22 @@ async function activateConnection(client, current, restoreRoute = false) {
   historyOffset = 0;
   api = client;
   state = current;
+  client.dataEpoch = isRegistryEpoch(current.registryEpoch) ? current.registryEpoch : undefined;
+  client.mutationBlock = () => {
+    const mode = compatibility();
+    return client !== api || mode === 'unknown' ? 'READER_UNVERIFIED' :
+      mode === 'incompatible' ? 'READER_INCOMPATIBLE' : undefined;
+  };
+  epochUnverified = false;
+  resetRecovery = undefined;
+  guidedMode = personEnrolTarget = undefined;
   sessionRecovery = undefined;
+  registryUncertain = undefined;
+  lastRegistryVerified = undefined;
+  lastLocalSave = undefined;
+  clearTimeout(launchRetry);
   reachable = true;
+  reconnectProbe = false;
   rfidObserved = false;
   latestWorkflowScan = undefined;
   eventLoop = new AbortController();
@@ -777,33 +953,38 @@ async function activateConnection(client, current, restoreRoute = false) {
   }
 }
 async function connectProfile(profile) {
-  if (foregroundRequests !== 1 || state?.session || capture) throw new Error('PROFILE_ACTIVE');
+  if (foregroundRequests !== 1 || capture) throw new Error('PROFILE_ACTIVE');
   if (!profile) throw new Error('INVALID_PROFILE');
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
   profileSwitching = true;
-  if (!api && page === 'home') render();
+  updateWorkConnection();
   try {
-    if (api) {
-      const latest = await api.request('status');
-      if (latest.session || capture) throw new Error('PROFILE_ACTIVE');
-    }
-    const current = navigator.onLine && profile === setupProfile && setupVerification && performance.now() - setupVerification.at < 5000
-      ? setupVerification.current : await candidate.request('status');
+    const proof = profile === setupProfile && setupVerification && performance.now() - setupVerification.at < 5000;
+    const current = proof && !api ? setupVerification.current : await candidate.request('status');
     verifyProfile(profile,current);
+    if (api) {
+      const live = api.endpoint === candidate.endpoint ? current : await api.request('status');
+      if (live.session || capture) throw new Error('PROFILE_ACTIVE');
+    }
     if (profile.role === 'operator') localStorage.setItem(savedProfileKey,rememberOperator(profile,current));
     await activateConnection(candidate,current);
   } catch (error) {
-    candidate.close();
+    if (api !== candidate) candidate.close();
     throw error;
   } finally {
     profileSwitching = false;
-    if (!api && page === 'home') render();
+    updateWorkConnection();
   }
 }
 
-async function reconnectOnLaunch() {
+async function reconnectOnLaunch(retry = false) {
   const profile = savedOperator();
-  if (!profile?.auto || pendingReconnect || api || foregroundRequests) return;
+  if (!profile?.auto || pendingReconnect || api) return;
+  if (foregroundRequests || (retry && (document.hidden || !navigator.onLine || preserveEditing() || page !== 'home'))) {
+    clearTimeout(launchRetry);
+    launchRetry = setTimeout(() => reconnectOnLaunch(true),8000);
+    return;
+  }
   const client = new HttpTransport(profile.endpoint,profile.credential);
   const attempt = {client,done:client.request('status')};
   pendingReconnect = attempt;
@@ -820,22 +1001,10 @@ async function reconnectOnLaunch() {
     client.close();
     render();
     status(error.message,true);
+    if (error.message === 'CONNECTION_FAILED') launchRetry = setTimeout(() => reconnectOnLaunch(true),8000);
   }
 }
 
-async function explainSetupConnectionFailure(endpoint) {
-  const probe = new HttpTransport(endpoint);
-  try {
-    await probe.request('status');
-    return 'AUTH_CONNECTION_FAILED';
-  } catch (error) {
-    if (error.message === 'HTTP_431') return 'HTTP_431';
-    if (error.message === 'UNAUTHORIZED') return 'AUTH_CONNECTION_FAILED';
-    return 'CONNECTION_FAILED';
-  } finally {
-    probe.close();
-  }
-}
 async function checkSetupProfile(profile) {
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
   setupProof = 'checking';
@@ -851,9 +1020,9 @@ async function checkSetupProfile(profile) {
     }
   } catch (error) {
     const code = error.message === 'CONNECTION_FAILED'
-      ? navigator.onLine ? await explainSetupConnectionFailure(profile.endpoint) : 'WIFI_UNAVAILABLE'
+      ? navigator.onLine ? 'CONNECTION_FAILED' : 'WIFI_UNAVAILABLE'
       : error.message;
-    if (profile === setupProfile) setupProof = code;
+    if (profile === setupProfile) setupProof = {code,httpStatus:error.httpStatus};
   } finally {
     candidate.close();
   }
@@ -937,8 +1106,19 @@ function firstSetup() {
   } else if (setupProof === 'verified') {
     verification.append(element('p',t('setupVerified')));
   } else {
-    verification.append(element('p',t(setupProof),'muted'));
-    if (setupProof === 'CONNECTION_FAILED') verification.append(caGuide(profile));
+    const {code,httpStatus} = setupProof;
+    const problem = element('p',errorDetail(code,httpStatus),'muted');
+    problem.setAttribute('role','status');
+    verification.append(problem);
+    if (code === 'CONNECTION_FAILED') {
+      verification.append(element('p',t('setupLocalNetwork')));
+      if (location.origin !== 'https://kpj3com-hub.github.io') {
+        const official = element('a',t('openOfficialApp'),'setup-link');
+        official.href = 'https://kpj3com-hub.github.io/CampusRFID-PWA/';
+        verification.append(element('p',t('setupOfficialOrigin')),official);
+      }
+      verification.append(caGuide(profile));
+    }
     verification.append(button('setupRetry',() => checkSetupProfile(profile),'secondary'));
   }
 
@@ -1033,6 +1213,113 @@ function installationControls() {
   updateInstallControl(control);
   return control;
 }
+async function checkResetResult(pending) {
+  if (pending.client !== api) return;
+  let current;
+  try { current = await refresh(pending.client); }
+  catch { status('resetUncertain',true); render(); return; }
+  if (!current) return;
+  if (current.resetPending) {
+    status('RESET_CLEANUP_PENDING',true);
+  } else if (current.registryEpoch && current.registryEpoch !== pending.epoch && current.storage.ready !== false) {
+    resetRecovery = undefined;
+    status('resetDone');
+  } else if (current.registryEpoch === pending.epoch && current.storage.ready !== false) {
+    resetRecovery = undefined;
+    status('resetNotApplied',true);
+  } else {
+    status('resetUncertain',true);
+  }
+  render();
+}
+
+async function previewReset() {
+  const client = api;
+  const epoch = client.dataEpoch;
+  const preview = await client.request('data/reset/preview',{});
+  const dialog = element('dialog',undefined,'leave-dialog reset-dialog');
+  const heading = element('h2',t('resetData'));
+  heading.id = 'reset-dialog-title';
+  dialog.setAttribute('aria-labelledby',heading.id);
+  const review = element('form');
+  const phrase = input('phrase','resetPhrase');
+  phrase.querySelector('input').autocomplete = 'off';
+  const discard = element('input');
+  discard.type = 'checkbox';
+  discard.required = true;
+  const acknowledge = element('label',undefined,'reset-acknowledge');
+  acknowledge.append(discard,element('span',t('resetDiscard')));
+  const actions = element('div',undefined,'actions');
+  const cancel = element('button',t('closeDetails'),'secondary');
+  const proceed = element('button',t('resetReview'),'reset-danger');
+  cancel.type = 'button';
+  proceed.type = 'submit';
+  actions.append(cancel,proceed);
+  review.append(phrase,acknowledge,actions);
+  const counts = element('ul',undefined,'reset-counts');
+  const keys = ['people','cards','subjects','items','categories','history','loans','queue','acknowledged'];
+  if (Object.hasOwn(preview.counts ?? {},'groups')) keys.splice(1,0,'groups');
+  for (const key of keys) {
+    counts.append(element('li',t('resetCount_'+key)+' · '+(preview.counts?.[key] ?? '—')));
+  }
+  const note = element('p',t('resetWarning'));
+  note.setAttribute('role','status');
+  let confirmation;
+  review.addEventListener('submit',event => {
+    event.preventDefault();
+    if (dialog.hasAttribute('data-reset-writing')) return;
+    if (!confirmation) {
+      const value = new FormData(review).get('phrase')?.trim();
+      if (!['RESET','รีเซต'].includes(value) || !discard.checked) {
+        note.textContent = t('INVALID_RESET_CONFIRMATION');
+        return;
+      }
+      confirmation = {challenge:preview.challenge,phrase:value,discard:true,confirm:true};
+      phrase.hidden = acknowledge.hidden = true;
+      note.textContent = t('resetFinalWarning');
+      proceed.textContent = t('resetNow');
+      cancel.focus();
+      return;
+    }
+    if (client !== api || epoch !== client.dataEpoch) { dialog.close(); status('RESET_STALE',true); return; }
+    dialog.dataset.resetWriting = '';
+    proceed.disabled = cancel.disabled = true;
+    note.textContent = t('resetWorking');
+    void act(async () => {
+      const pending = {client,epoch};
+      try { await client.request('data/reset/commit',confirmation); }
+      catch (err) {
+        if (!['CONNECTION_FAILED','RESET_CLEANUP_PENDING','STORAGE_MEMORY','STORAGE_WRITE_FAILED'].includes(err.message)) {
+          throw err;
+        }
+      }
+      resetRecovery = pending;
+      await checkResetResult(pending);
+      wakeEventPoll?.();
+    }).finally(() => dialog.close());
+  });
+  cancel.addEventListener('click',() => dialog.close());
+  dialog.addEventListener('cancel',event => {
+    if (dialog.hasAttribute('data-reset-writing')) event.preventDefault();
+  });
+  dialog.addEventListener('close',() => dialog.remove(),{once:true});
+  dialog.append(heading,note,element('p',t('resetPreserves')),counts,review);
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function resetSettings() {
+  const details = element('details',undefined,'setup-help reset-settings');
+  details.append(element('summary',t('resetData')));
+  if (state.resetPending) details.append(element('p',t('RESET_CLEANUP_PENDING')));
+  if (resetRecovery) details.append(button('resetCheck',() => checkResetResult(resetRecovery),'secondary'));
+  else if (state.resetPending) details.append(button('resetCheck',async () => { await refresh(); render(); },'secondary'));
+  else if (!state.resetPending) {
+    details.append(element('p',t('resetBackupHint')),button('resetReview',previewReset,'secondary'));
+  }
+  return details;
+}
+
 function connection() {
   const setup = () => button('setupStart',() => navigate('setup'),'secondary');
   if (api) return panel(
@@ -1053,9 +1340,12 @@ function connection() {
     connectionAdvanced(
       element('p',state.device.hostname + ' · ' + state.device.ip),
       ...(state.device.loanAuthority ? [element('p',t('loanAuthority')+' · '+state.device.loanAuthority)] : []),
-      element('p',t('storage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+      element('p',t('databaseUsage')+' · '+state.storage.bytes+' / '+state.storage.limit+' B','muted'),
+      ...(Number.isFinite(state.storage.filesystemCapacity) && Number.isFinite(state.storage.filesystemBytes)
+        ? [element('p',t('filesystemFree')+' · '+Math.max(0,state.storage.filesystemCapacity-state.storage.filesystemBytes)+' B','muted')] : []),
     ),
-    setupLink(),connectionActions());
+    setupLink(),connectionActions(),
+    ...(state.role === 'admin' && state.capabilities?.includes('reset-all-data') ? [resetSettings()] : []));
   const suggested = ['127.0.0.1','localhost','[::1]'].includes(location.hostname) ? location.origin : '';
   return panel(setup(),installationControls(),profileControls(),savedProfileControls(),setupLink(),
     connectionAdvanced(element('p',t('hint'),'muted'),form([
@@ -1074,18 +1364,21 @@ function connection() {
 }
 function connectionActions() {
   const actions = element('div',undefined,'actions session-actions');
-  actions.append(button('backup',() => navigate('backup'),'secondary'),button('disconnect', async () => {
+  actions.append(decoratedButton('backup','backup',trigger => navigate('backup',trigger),'secondary','button-icon'),button('disconnect', async () => {
       const saved = savedOperator();
       if (saved?.auto) {
         const {endpoint,credential} = saved;
         localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
       }
       await cancelCapture();
+      routeRead?.abort();
       eventLoop?.abort(); wakeEventPoll?.(); api.close(); catalogLoading = undefined;
       api = state = catalog = history = report = selectedRow = loanAvailability = undefined;
       homeCatalogRequested = false;
-      sessionRecovery = undefined;
-      latestWorkflowScan = undefined; reachable = false;
+      sessionRecovery = registryUncertain = lastLocalSave = lastRegistryVerified = undefined;
+      resetRecovery = undefined;
+      clearTimeout(launchRetry);
+      latestWorkflowScan = undefined; reachable = reconnectProbe = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
       flash.hidden = true; render();
     },'secondary'));
@@ -1259,6 +1552,7 @@ function workflows(kind) {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
       if (value.categoryId) chooseCategory(value.categoryId);
+      if (value.action === 'return' && state.capabilities?.includes('return-condition')) value.requireReturnCondition = true;
       return sessionAction('start',value);
     });
     prepare.dataset.sessionStart = '';
@@ -1269,18 +1563,19 @@ function workflows(kind) {
       equipmentPage[kind] = 0;
       redrawEquipment?.();
     });
-    return panel(latest,prepare,...(kind === 'loans' ? [equipmentBoard('loans',() => category.value)] : []));
+    return panel(latest,backupEvidence(true),prepare,...(kind === 'loans' ? [equipmentBoard('loans',() => category.value)] : []));
   }
   const awaiting = session.stage === 'await_teacher';
   const prompt = awaiting ? 'scanTeacher' : kind === 'attendance' ? 'scanStudents' :
     session.mode === 'student' ? 'scanLoans' : 'scanItems';
   const count = session.recordCount ?? (Array.isArray(session.records) ? session.records.length : undefined);
   const parts = [element('p',t('activeRound')+' · '+t(kind)),element('h2',t(prompt)),
-    element('p',t('count')+' · '+(count ?? '—')),latest];
+    element('p',t('count')+' · '+(count ?? '—')),latest,backupEvidence(true)];
   if (session.teacherId) parts.push(element('p',t('teacher')+' · '+displayName('people',session.teacherId)));
   if (session.borrowerId) parts.push(element('p',t('borrowerName')+' · '+displayName('people',session.borrowerId)));
   if (kind === 'attendance') parts.push(attendanceCounts(session.action === 'in' ? count : undefined,
     session.action === 'out' ? count : undefined));
+  if (kind === 'attendance' && session.rosterKnown === false) parts.push(element('p',t('unassignedRoster'),'muted'));
   if (!awaiting && (kind === 'attendance' || session.mode === 'student')) parts.push(element('p',t('closeWithTeacher'),'muted'));
   if (session.pendingItemId) parts.push(element('p',displayName('items',session.pendingItemId)));
   const loanAuthority = state.device.loanAuthority == null || state.device.loanAuthority === state.device.id;
@@ -1296,9 +1591,18 @@ function workflows(kind) {
     cancel.dataset.sessionWrite = '';
     actions.append(cancel);
   }
-  if (!awaiting && (kind === 'inventory' || (kind === 'loans' && loanAuthority &&
+  if (session.requireReturnCondition && session.pendingItemId && loanAuthority) {
+    const condition = select('condition','returnCondition',[['',t('selectReturnCondition')],
+      ['ok',t('returnNormal')],['damaged',t('returnDamaged')]]);
+    const confirm = form([condition],'confirmReturn',data =>
+      sessionAction('confirm',{id:session.id,itemId:session.pendingItemId,condition:data.get('condition')}));
+    confirm.querySelector('button[type="submit"]').dataset.sessionWrite = '';
+    parts.push(confirm);
+  } else if (!awaiting && (kind === 'inventory' || (kind === 'loans' && loanAuthority &&
       session.mode === 'teacher' && session.pendingItemId))) {
-    const save = button(kind === 'loans' ? 'saveLoan' : 'confirm',() => sessionAction('confirm',{id:session.id}));
+    const manual = state.capabilities?.includes('manual-backup');
+    const label = kind === 'loans' ? (manual ? 'saveLoanLocal' : 'saveLoan') : (manual ? 'confirmLocal' : 'confirm');
+    const save = button(label,() => sessionAction('confirm',{id:session.id}));
     save.dataset.sessionWrite = '';
     actions.append(save);
   }
@@ -1338,11 +1642,17 @@ async function waitForCapture(current) {
         if (signal.aborted || capture !== current || foregroundRequests) return;
         const changed = next.phase !== current.state.phase;
         current.state = next;
-        if (changed) render();
+        if (changed) {
+          if (current.field) uidFillResult(current,next);
+          else render();
+        }
       } catch (error) {
         if (signal.aborted || capture !== current || foregroundRequests) return;
         if (error.message === 'CAPTURE_NOT_FOUND') {
-          capture = undefined; render(); status('captureExpired'); return;
+          capture = undefined;
+          if (current.field) current.message.textContent = t('captureExpired');
+          else { render(); status('captureExpired'); }
+          return;
         }
         failed = true;
       }
@@ -1351,6 +1661,7 @@ async function waitForCapture(current) {
   }
 }
 async function confirmCapture(current) {
+  if (registryUncertain) { updateRegistryRecovery(); return; }
   let result;
   try { result = await current.client.request('rfid/capture/confirm',{key:current.key}); }
   catch (error) {
@@ -1360,8 +1671,22 @@ async function confirmCapture(current) {
   }
   if (result.phase !== 'saved') throw new Error('CAPTURE_UNCERTAIN');
   if (capture === current) capture = undefined;
+  personEnrolTarget = undefined;
   await refresh(current.client,true);
   if (api === current.client) { render(); status('saved'); }
+}
+async function beginRegistryCapture(target,record) {
+  const client = api;
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('');
+  const state = await client.request('rfid/capture/start',{key,entity:target,record});
+  const current = {client,key,state,label:target === 'cards' ? displayName('people',record.personId) : record.name};
+  if (api !== client || page !== 'registry') {
+    await cancelCapture(current);
+    return;
+  }
+  capture = current;
+  render();
+  void waitForCapture(current);
 }
 function enrolment(target, row) {
   const title = element('h2',t(target === 'cards' ? 'enrolCard' : 'enrolTag'));
@@ -1373,17 +1698,8 @@ function enrolment(target, row) {
         select('categoryId','category',options('categories'),row?.categoryId),
         select('condition','condition',choices(['ok','damaged']),row?.condition),
       ];
-    return panel(title,form(fields,target === 'cards' ? 'enrolScanCard' : 'enrolScanTag',async data => {
-      const client = api;
-      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('');
-      const record = Object.fromEntries(data);
-      const state = await client.request('rfid/capture/start',{key,entity:target,record});
-      const current = {client,key,state,label:target === 'cards' ? displayName('people',record.personId) : record.name};
-      if (api !== client || page !== 'registry' || entity !== target) {
-        await cancelCapture(current); return;
-      }
-      capture = current; render(); void waitForCapture(current);
-    }));
+    return panel(title,form(fields,target === 'cards' ? 'enrolScanCard' : 'enrolScanTag',data =>
+      beginRegistryCapture(target,Object.fromEntries(data))));
   }
   const current = capture;
   return panel(title,element('p',current.label),
@@ -1393,7 +1709,165 @@ function enrolment(target, row) {
     ] : [element('p',t(current.state.reason || 'enrolPresent'))]),
     button('cancel',async () => { await cancelCapture(current); render(); },'secondary'));
 }
-function registry() {
+function scanUidField(name,caption,value,type,itemId) {
+  const field = input(name,caption,value,'text',name === 'uid');
+  if (state.role !== 'admin' || !state.capabilities?.includes('uid-fill')) return field;
+  const pair = element('div',undefined,'uid-field');
+  pair.append(field,button('fillUid',() => startUidFill(field.querySelector('input'),type,itemId),'secondary'));
+  return pair;
+}
+
+async function startUidFill(field,entity,itemId) {
+  const client = api;
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('');
+  const phase = await client.request('rfid/capture/start',{key,entity,itemId});
+  if (client !== api || !field.isConnected) {
+    await cancelCapture({client,key});
+    return;
+  }
+  const dialog = element('dialog',undefined,'leave-dialog');
+  const message = element('p',t('enrolPresent'));
+  message.setAttribute('role','status');
+  const done = element('button',t('cancel'),'secondary');
+  done.type = 'button';
+  done.addEventListener('click',() => dialog.close());
+  const current = {client,key,state:phase,field,dialog,message,done};
+  dialog.append(element('h2',t('fillUid')),message,done);
+  dialog.addEventListener('close',() => {
+    dialog.remove();
+    if (capture === current) void cancelCapture(current);
+  },{once:true});
+  document.body.append(dialog);
+  capture = current;
+  dialog.showModal();
+  void waitForCapture(current);
+}
+
+function uidFillResult(current,phase) {
+  if (phase.phase === 'captured') {
+    if (current.field.isConnected && api === current.client) {
+      current.field.value = phase.uid;
+      current.field.dispatchEvent(new Event('input',{bubbles:true}));
+      current.message.textContent = t('uidFilled');
+    }
+    current.done.textContent = t('closeDetails');
+  } else if (phase.phase === 'rejected') current.message.textContent = errorText(phase.reason);
+}
+
+function nextEquipmentId(category) {
+  const ids = (catalog?.items ?? []).filter(item => item.categoryId === category).map(item => item.id);
+  if (ids.length < 2) return '';
+  const parts = ids.map(id => /^(.*?)([0-9]{1,10})$/.exec(id));
+  const first = parts[0];
+  if (!first || parts.some(part => !part || part[1] !== first[1] || part[2].length !== first[2].length)) return '';
+  const used = new Set(catalog.items.map(item => item.id));
+  let number = Math.max(...parts.map(part => Number(part[2])));
+  const ceiling = 10 ** first[2].length;
+  while (++number < ceiling) {
+    const candidate = first[1]+String(number).padStart(first[2].length,'0');
+    if (!used.has(candidate)) return candidate;
+  }
+  return '';
+}
+
+function registryEvidence(pending) {
+  const {route,data} = pending;
+  const uid = value => String(value ?? '').replace(/[\s:-]/g,'').toUpperCase();
+  if (route === 'registry/cards/replace') {
+    const old = catalogRow('cards',uid(data.oldUid)), replacement = catalogRow('cards',uid(data.newUid));
+    return Boolean(old?.revoked && replacement?.personId && replacement.personId === old.personId);
+  }
+  if (route.startsWith('registry/import/')) {
+    const target = data.entity === 'students' ? 'people' : 'items';
+    return data.rows.every(row => {
+      const entry = catalogRow(target,row.id);
+      return entry && entry.name === row.name && (!row.uid || (target === 'items' ? entry.uid === uid(row.uid) :
+        catalogRow('cards',uid(row.uid))?.personId === row.id));
+    });
+  }
+  const target = route.split('/').at(-1);
+  const row = catalogRow(target,target === 'cards' ? uid(data.id) : data.id);
+  if (!row) return false;
+  if (data.operation === 'delete') return row.deleted === true;
+  if (data.operation === 'suspend') return row.active === false;
+  if (data.operation === 'revoke') return row.revoked === true;
+  const guard = ['createOnly','editOnly','expectedRegistryRevision','operation','id'];
+  const projected = pending.projected ?? data;
+  return !row.deleted && row.active !== false && Object.entries(projected).every(([key,value]) => {
+    if (guard.includes(key) || (key === 'uid' && !value)) return true;
+    if (key === 'roster' && Array.isArray(value)) {
+      return Array.isArray(row.roster) && row.roster.length === value.length && value.every(id => row.roster.includes(id));
+    }
+    if (value === null) return row[key] === null;
+    return JSON.stringify(row[key] ?? (value === '' ? '' : undefined)) === JSON.stringify(key === 'uid' ? uid(value) : value);
+  });
+}
+
+function updateRegistryRecovery() {
+  const notice = document.querySelector('#registry-write-check');
+  if (!notice) return;
+  notice.hidden = !registryUncertain;
+  notice.replaceChildren();
+  if (registryUncertain) notice.append(element('p',t('registryCheckNeeded')),button('checkSessionStatus',checkRegistryWrite,'secondary'));
+}
+async function checkRegistryWrite() {
+  const pending = registryUncertain;
+  if (!pending || pending.client !== api) return;
+  try {
+    const records = await pending.client.request('catalog');
+    if (pending.client !== api || registryUncertain !== pending) return;
+    if (records.registryEpoch !== pending.epoch) {
+      epochUnverified = true;
+      updateWorkConnection();
+      updateRegistryRecovery();
+      return;
+    }
+    useCatalog(records);
+    const matches = registryEvidence(pending);
+    if (matches || pending.receipt) lastRegistryVerified = {route:pending.route,data:pending.data};
+    registryUncertain = undefined;
+    updateRegistryRecovery();
+    status(pending.receipt ? 'saved' : matches ? 'registryMatches' : 'registryChecked',!pending.receipt);
+  } catch {
+    updateRegistryRecovery();
+  }
+}
+async function registryWrite(route,data,projected) {
+  if (registryUncertain) { updateRegistryRecovery(); return false; }
+  if (lastRegistryVerified?.route === route && JSON.stringify(lastRegistryVerified.data) === JSON.stringify(data)) {
+    status('registryMatches'); return false;
+  }
+  const client = api;
+  const epoch = client.dataEpoch;
+  let reply;
+  try { reply = await client.request(route,data); }
+  catch (error) {
+    if (!['CONNECTION_FAILED','STORAGE_WRITE_FAILED','STORAGE_MEMORY','STORAGE_UNAVAILABLE'].includes(error.message)) throw error;
+    registryUncertain = {client,route,data,projected,epoch};
+    status(error.message,true,error.httpStatus);
+    await checkRegistryWrite();
+    return false;
+  }
+  if (!reply?.transactionId) {
+    registryUncertain = {client,route,data,projected,epoch};
+    await checkRegistryWrite();
+    return false;
+  }
+  if (reply?.transactionId) lastLocalSave = reply.transactionId;
+  try {
+    const records = await client.request('catalog');
+    if (client !== api) return false;
+    if (records.registryEpoch !== epoch) throw new Error('DATA_EPOCH_CHANGED');
+    useCatalog(records);
+    return true;
+  } catch {
+    registryUncertain = {client,route,data,projected,epoch,receipt:reply.transactionId};
+    updateRegistryRecovery();
+    return false;
+  }
+}
+
+function registryLegacy() {
   const enabled = state.role === 'admin' ? ['people','cards','subjects','items','categories'] : ['subjects'];
   if (!enabled.includes(entity)) entity = 'subjects';
   const tabs = element('div',undefined,'actions');
@@ -1402,49 +1876,497 @@ function registry() {
     entity = type; selectedRow = undefined; importPreview = undefined; render();
   },entity === type ? '' : 'secondary'));
   const row = selectedRow;
-  const fields = [input('id',entity === 'cards' ? 'uid' : 'id',row?.id ?? '')];
+  const fields = [entity === 'cards' ? scanUidField('id','uid',row?.id ?? '',row ? 'fill-card' : 'fill-unassigned') :
+    input('id','id',row?.id ?? '')];
+  if (entity === 'items' && row) fields[0].querySelector('input').readOnly = true;
   if (entity !== 'cards') fields.push(input('name','name',row?.name ?? '', 'text', true));
   if (entity === 'people') fields.push(select('role','role',choices(['student','teacher']),row?.role));
   if (entity === 'cards') fields.push(select('personId','personId',options('people'),row?.personId));
   if (entity === 'categories') fields.push(input('nameEn','nameEn',row?.nameEn ?? '', 'text', true));
-  if (entity === 'items') fields.push(input('uid','uid',row?.uid ?? '', 'text', true),
-    select('categoryId','category',options('categories'),row?.categoryId),
+  if (entity === 'items') fields.push(scanUidField('uid','uid',row?.uid ?? '','fill-unassigned',row?.id),
+    select('categoryId','category',options('categories'),row?.categoryId ?? lastCategory),
     select('condition','condition',choices(['ok','damaged']),row?.condition));
   if (entity === 'subjects') fields.push(select('kind','kind',choices(['course','activity']),row?.kind),
     input('year','year',row?.year ?? '', 'number', true),
     select('term','term',['1','2','3'].map(value => [value,value]),String(row?.term ?? '1')),
     select('roster','roster',options('people',person => person.role === 'student'),row?.roster ?? [],true));
-  if (state.role === 'admin') fields.push(select('operation','operation',
+  if (state.role === 'admin' && (entity !== 'items' || row)) fields.push(select('operation','operation',
     choices(entity === 'cards' && state.capabilities?.includes('card-lifecycle') ?
       ['save','suspend','delete','revoke'] : ['save','suspend','delete']),'save'));
-  const edit = form(fields,'apply',async data => {
+  const edit = form(fields,entity === 'items' && !row ? 'saveAndNextItem' : 'apply',async data => {
     const input = {...Object.fromEntries(data),operation:data.get('operation') ?? 'save'};
     if (!input.nameEn) delete input.nameEn;
     if (entity === 'subjects') {
       Object.assign(input,{year:Number(input.year),term:Number(input.term),roster:data.getAll('roster')});
     }
-    await api.request('registry/'+entity,input);
+    if (entity === 'items' && !row && input.operation === 'save') input.createOnly = true;
+    if (!await registryWrite('registry/'+entity,input)) return false;
+    if (entity === 'items' && input.categoryId) chooseCategory(input.categoryId);
     selectedRow = undefined;
-    await refresh(api,true); render(); status('saved');
+    render(); status('saved');
   });
-  const rows = (catalog?.[entity] ?? []).filter(record => !record.deleted).map(record => [
-    record.id,rowName(record) || displayName('people',record.personId),
-    record.revoked ? t('revoked') : record.active === false ? t('suspend') : '—',button('edit',() => {
-      selectedRow = record; render(); screen.querySelector('[name=id]')?.focus();
-    },'secondary'),
-  ]);
+  const rows = element('div');
+  const category = edit.querySelector('[name="categoryId"]');
+  const tools = element('div',undefined,'actions');
+  const search = element('input');
+  search.type = 'search';
+  search.setAttribute('aria-label',t('equipmentSearch'));
+  const suggestion = element('button',undefined,'secondary');
+  suggestion.type = 'button';
+  const nextItem = () => nextEquipmentId(category?.value);
+  suggestion.addEventListener('click',() => {
+    const field = edit.querySelector('[name="id"]');
+    field.value = nextItem();
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+  function drawRows() {
+    const filter = search.value.trim().toLocaleLowerCase();
+    rows.replaceChildren(table(entity === 'items' ? ['id','name','condition','edit'] :
+      ['id','name','operation','edit'],(catalog?.[entity] ?? []).filter(record => !record.deleted &&
+      (!category || record.categoryId === category.value) && (!filter ||
+      [record.id,record.name,record.nameEn].some(value => value?.toLocaleLowerCase().includes(filter)))).map(record => [
+        record.id,rowName(record) || displayName('people',record.personId),
+        entity === 'items' ? t(record.condition ?? 'healthUnknown') :
+          record.revoked ? t('revoked') : record.active === false ? t('suspend') : '—',
+        button('edit',() => { selectedRow = record; render(); screen.querySelector('[name=id]')?.focus(); },'secondary'),
+      ])));
+    if (category) {
+      const id = !row && nextItem();
+      suggestion.textContent = id ? t('useSuggested')+' · '+id : '';
+      suggestion.hidden = !id;
+    }
+  }
+  if (category) {
+    search.addEventListener('input',drawRows);
+    category.addEventListener('change',() => { chooseCategory(category.value); drawRows(); });
+    tools.append(labelled('equipmentSearch',search),suggestion);
+    if (row) tools.append(button('addNextItem',() => { selectedRow = undefined; render(); },'secondary'));
+  }
+  drawRows();
   const extra = [];
   if (state.role === 'admin' && state.capabilities?.includes('bulk-import') && ['people','items'].includes(entity)) {
     extra.push(importView(entity === 'people' ? 'students' : 'assets'));
   }
   if (state.role === 'admin' && entity === 'cards' && state.capabilities?.includes('card-lifecycle')) {
-    extra.push(element('h2',t('replaceCard')),form([input('oldUid','oldUid',row?.id ?? ''),input('newUid','newUid')],'replaceCard',async data => {
-      await api.request('registry/cards/replace',Object.fromEntries(data));
-      selectedRow = undefined; await refresh(api,true); render(); status('saved');
-    }));
+    extra.push(cardReplacement(row));
   }
   const canCapture = state.role === 'admin' && state.capabilities?.includes('rfid-capture') && ['cards','items'].includes(entity);
-  return panel(tabs,element('h2',t(entity)),...(canCapture ? [enrolment(entity,row)] : []),edit,...extra,table(['id','name','operation','edit'],rows));
+  const pending = element('div');
+  pending.id = 'registry-write-check';
+  pending.hidden = true;
+  return panel(tabs,element('h2',t(entity)),pending,edit,tools,rows,...(canCapture ? [enrolment(entity,row)] : []),...extra);
+}
+function cardReplacement(row) {
+    const oldCards = select('registeredCard','chooseRegisteredCard',[['',t('chooseRegisteredCard')],
+      ...(catalog?.cards ?? []).filter(card => card.active !== false && !card.revoked && !card.deleted)
+        .map(card => [card.id,displayName('people',card.personId)+' · '+card.id])],row?.id ?? '');
+    oldCards.querySelector('select').required = false;
+    const replace = form([oldCards,scanUidField('oldUid','oldUid',row?.id ?? '','fill-card'),
+      scanUidField('newUid','newUid','','fill-unassigned')],'replaceCard',async data => {
+      const {oldUid,newUid} = Object.fromEntries(data);
+      if (!await registryWrite('registry/cards/replace',{oldUid,newUid})) return false;
+      selectedRow = undefined; render(); status('saved');
+    });
+    oldCards.querySelector('select').addEventListener('change',event => {
+      replace.querySelector('[name="oldUid"]').value = event.currentTarget.value;
+    });
+    return panel(element('h2',t('replaceCard')),replace);
+}
+const guidedSections = {
+  teachers:['people','teacher'], students:['people','student'], groups:['groups'],
+  courses:['subjects','course'], activities:['subjects','activity'],
+  items:['items'], categories:['categories'], cards:['cards'], registryImport:[],
+};
+const groupFiltersKeys = ['educationLevel','classYear','department','section'];
+const liveGroups = () => (catalog?.groups ?? []).filter(group => group.active !== false && !group.deleted);
+
+function groupFilters(onChange) {
+  const filters = element('div',undefined,'grid academic-filters');
+  const fields = groupFiltersKeys.map(key => {
+    const values = [...new Set(liveGroups().map(group => String(group[key] ?? '')).filter(Boolean))].sort();
+    const control = select(key,key,[['',t('allHistory')],...values.map(value => [value,value])]);
+    const field = control.querySelector('select');
+    field.required = false;
+    field.addEventListener('change',onChange);
+    filters.append(control);
+    return [key,field];
+  });
+  return {filters,matches:group => fields.every(([key,field]) => !field.value ||
+    (group && String(group[key] ?? '') === field.value))};
+}
+
+function namedGroupValue(key,value = '',optional = false) {
+  const customValue = '\x01';
+  const values = [...new Set([...liveGroups().map(group => group[key]),value].filter(Boolean))].sort();
+  const selector = select(key,key,[['',t('chooseValue')],...values.map(item => [item,item]),
+    [customValue,t('enterNewValue')]],value);
+  const chosen = selector.querySelector('select');
+  const custom = input(key+'Custom','newAcademicValue','','text',true);
+  const field = custom.querySelector('input');
+  const sync = () => {
+    custom.hidden = chosen.value !== customValue;
+    field.required = !custom.hidden;
+    field.disabled = custom.hidden;
+  };
+  chosen.required = !optional;
+  chosen.addEventListener('change',sync);
+  sync();
+  return {selector,custom,read:() => (chosen.value === customValue ? field.value : chosen.value).trim(),
+    fill(item) {
+      if ([...chosen.options].some(option => option.value === item)) chosen.value = item;
+      else { chosen.value = customValue; field.value = item; }
+      sync();
+      chosen.dispatchEvent(new Event('change',{bubbles:true}));
+    }};
+}
+
+function referencePanel(content, sources) {
+  const details = element('details',undefined,'setup-help');
+  details.append(element('summary',t('kicecReference')),element('p',t('kicecReferenceHint'),'muted'),...content);
+  const links = element('div',undefined,'actions');
+  for (const [key,url] of sources) {
+    const link = element('a',t(key));
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    links.append(link);
+  }
+  details.append(links);
+  return details;
+}
+
+function groupEditor(row) {
+  const controls = Object.fromEntries(['educationLevel','department','major','section'].map(key =>
+    [key,namedGroupValue(key,row?.[key],key === 'major' || key === 'section')]));
+  const year = input('classYear','classYear',row?.classYear ?? '','number');
+  const yearInput = year.querySelector('input');
+  yearInput.min = '1';
+  yearInput.max = '99';
+  const levelReference = select('referenceLevel','referenceLevel',[['',t('chooseValue')],...kicecReference.levels
+    .map(([level,number],index) => [String(index),level+' '+number])]);
+  const departmentReference = select('referenceDepartment','referenceDepartment',[['',t('chooseValue')],
+    ...kicecReference.departments.map(name => [name,name])]);
+  for (const widget of [levelReference,departmentReference]) widget.querySelector('select').required = false;
+  levelReference.addEventListener('change',event => {
+    const value = event.target.value;
+    if (!value) return;
+    const [level,number] = kicecReference.levels[Number(value)];
+    controls.educationLevel.fill(level);
+    yearInput.value = number;
+  });
+  departmentReference.addEventListener('change',event => {
+    if (event.target.value) controls.department.fill(event.target.value);
+  });
+  return {fields:[controls.educationLevel.selector,controls.educationLevel.custom,year,
+    ...['department','major','section'].flatMap(key => [controls[key].selector,controls[key].custom]),
+    referencePanel([levelReference,departmentReference],[['kicecAdmissions',kicecReference.sources.admissions],
+      ['kicecDepartments',kicecReference.sources.departments]])],
+    values:() => ({classYear:Number(yearInput.value),
+      ...Object.fromEntries(Object.entries(controls).map(([key,value]) => [key,value.read()]))})};
+}
+
+function rosterEditor(row) {
+  const known = row ? [['keep',t('keepRoster')]] : [];
+  const type = select('rosterMode','roster',[...known,['unassigned',t('unassignedRoster')],['assigned',t('assignRoster')]],
+    row ? 'keep' : 'unassigned');
+  const mode = type.querySelector('select');
+  const people = (catalog?.people ?? []).filter(person => person.role === 'student' &&
+    ((!person.deleted && person.active !== false) || row?.roster?.includes(person.id)));
+  const allowed = new Set(people.map(person => person.id));
+  const initial = Array.isArray(row?.roster) ? row.roster.filter(id => allowed.has(id)) : [];
+  const manual = new Set(initial), groups = new Set(), exclude = new Set();
+  const chosen = () => [...new Set([...manual,...people.filter(person => !person.deleted && person.active !== false &&
+    groups.has(person.groupId)).map(person => person.id)])].filter(id => !exclude.has(id));
+  const summary = element('p');
+  summary.setAttribute('role','status');
+  const groupList = element('div',undefined,'academic-choices');
+  const studentList = element('div',undefined,'academic-choices');
+  const search = element('input');
+  search.type = 'search';
+  const filter = groupFilters(drawGroups);
+  const choice = (text,checked,change) => {
+    const label = element('label',undefined,'academic-choice');
+    const check = element('input');
+    check.type = 'checkbox';
+    check.checked = checked;
+    check.addEventListener('change',() => change(check.checked));
+    label.append(check,element('span',text));
+    return label;
+  };
+  const drawCount = () => {
+    const count = mode.value === 'keep' ? row.roster?.length : mode.value === 'assigned' ? chosen().length : undefined;
+    summary.textContent = count === undefined ? t('unassignedRoster') : t('selectedStudents')+' · '+count;
+  };
+  function drawGroups() {
+    groupList.replaceChildren(...liveGroups().filter(filter.matches).map(group =>
+      choice(group.name,groups.has(group.id),checked => {
+        if (checked) groups.add(group.id); else groups.delete(group.id);
+        drawCount();
+        drawStudents();
+      })));
+    if (!groupList.childElementCount) groupList.append(empty());
+  }
+  function drawStudents() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const selection = new Set(chosen());
+    studentList.replaceChildren(...people.filter(person => !query ||
+      [person.id,person.name].some(value => value?.toLocaleLowerCase().includes(query)))
+      .map(person => choice(person.name+' · '+person.id,selection.has(person.id),checked => {
+        if (checked) { manual.add(person.id); exclude.delete(person.id); }
+        else { manual.delete(person.id); exclude.add(person.id); }
+        drawCount();
+      })));
+  }
+  search.addEventListener('input',drawStudents);
+  const adjustments = element('details',undefined,'setup-help');
+  adjustments.append(element('summary',t('adjustStudents')),labelled('registrySearch',search),studentList);
+  const clear = button('clearRoster',() => {
+    manual.clear(); groups.clear(); exclude.clear();
+    drawGroups(); drawStudents(); drawCount();
+    mode.dispatchEvent(new Event('change',{bubbles:true}));
+  },'secondary');
+  const box = element('div',undefined,'academic-roster');
+  box.append(element('p',t('groupSnapshotHelp'),'muted'),
+    ...(Array.isArray(row?.roster) && initial.length !== row.roster.length ?
+      [element('p',t('rosterObsolete'),'muted')] : []),
+    filter.filters,groupList,adjustments,clear);
+  const sync = () => { box.hidden = mode.value !== 'assigned'; drawCount(); };
+  mode.addEventListener('change',sync);
+  drawGroups(); drawStudents(); sync();
+  const wrapper = element('div',undefined,'academic-roster');
+  wrapper.append(type,summary,box);
+  return {wrapper,selection() {
+    if (mode.value === 'keep') return {input:{},expected:{}};
+    if (mode.value === 'unassigned') return {input:{roster:null},expected:{roster:null}};
+    return {input:{roster:[...manual],rosterGroups:[...groups],rosterExclude:[...exclude]},expected:{roster:chosen()}};
+  }};
+}
+
+function courseReference(name,code) {
+  const control = select('referenceCourse','referenceCourse',[['',t('chooseValue')],
+    ...kicecReference.courses.map(([id,title,year],index) => [String(index),id+' · '+title+' ('+year+')'])]);
+  control.querySelector('select').required = false;
+  control.addEventListener('change',event => {
+    if (!event.target.value) return;
+    const [courseCode,title] = kicecReference.courses[Number(event.target.value)];
+    name.value = title;
+    code.value = courseCode;
+  });
+  return referencePanel([control],[['kicecHandbook2567',kicecReference.sources.handbook2567],
+    ['kicecHandbook2568',kicecReference.sources.handbook2568]]);
+}
+
+function guidedGuard(row,revision) {
+  return {...(row ? {editOnly:true} : {createOnly:true}),expectedRegistryRevision:revision};
+}
+
+function guidedEditor(tableName,kind,row) {
+  const revision = catalog?.registryRevision;
+  const id = tableName === 'cards' ?
+    (row ? input('id','uid',row.id) : scanUidField('id','uid','','fill-unassigned')) :
+    input('id','id',row?.id ?? (tableName === 'groups' ? 'group-'+crypto.randomUUID() : ''));
+  id.hidden = tableName === 'groups';
+  id.querySelector('input').readOnly = Boolean(row);
+  if (tableName !== 'cards') id.querySelector('input').pattern = '[A-Za-z0-9_\\-]{1,48}';
+  const name = input('name','name',row?.name ?? '');
+  const fields = [id];
+  if (tableName !== 'cards' && tableName !== 'groups') fields.push(name);
+  let group, roster;
+  if (tableName === 'groups') {
+    group = groupEditor(row);
+    fields.push(...group.fields);
+  }
+  if (tableName === 'people' && kind === 'student') {
+    const classified = select('groupId','studentGroup',[['',t('unclassifiedStudent')],
+      ...liveGroups().map(record => [record.id,record.name])],row?.groupId ?? '');
+    classified.querySelector('select').required = false;
+    fields.push(classified);
+  }
+  if (tableName === 'cards') {
+    const person = select('personId','personId',options('people').map(([id,name]) => [id,name+' · '+id]),row?.personId);
+    if (row) person.querySelector('select').disabled = true;
+    fields.push(person);
+  }
+  if (tableName === 'categories') fields.push(input('nameEn','nameEn',row?.nameEn ?? '','text',true));
+  if (tableName === 'items') fields.push(scanUidField('uid','uid',row?.uid ?? '','fill-unassigned',row?.id),
+    select('categoryId','category',options('categories'),row?.categoryId ?? lastCategory),
+    select('condition','condition',choices(['ok','damaged']),row?.condition ?? 'ok'));
+  if (tableName === 'subjects') {
+    const code = input('courseCode','courseCode',row?.courseCode ?? '','text',true);
+    roster = rosterEditor(row);
+    fields.push(code,input('year','year',row?.year ?? '','number'),
+      select('term','term',['1','2','3'].map(value => [value,value]),String(row?.term ?? '1')),
+      roster.wrapper);
+    if (kind === 'course') fields.push(courseReference(name.querySelector('input'),code.querySelector('input')));
+  }
+  const editor = form(fields,'registrySave',async data => {
+    let input = Object.fromEntries(data);
+    for (const key of Object.keys(input)) if (typeof input[key] === 'string') input[key] = input[key].trim();
+    if (tableName === 'groups') input = {id:input.id,...group.values()};
+    if (tableName === 'people') input.role = kind;
+    if (tableName === 'cards' && row) input.personId = row.personId;
+    let expected;
+    if (tableName === 'subjects') {
+      const selection = roster.selection();
+      input = {id:input.id,name:input.name,courseCode:input.courseCode,year:Number(input.year),term:Number(input.term),
+        kind,...selection.input};
+      expected = {id:input.id,name:input.name,courseCode:input.courseCode,year:input.year,term:input.term,kind,...selection.expected};
+    }
+    if (tableName === 'categories' && !input.nameEn) input.nameEn = input.name;
+    if (tableName === 'groups') expected = {...input,...Object.fromEntries(['educationLevel','department','major','section']
+      .map(key => [key,input[key].replace(/[ \t\r\n]+/g,' ')]))};
+    if (!await registryWrite('registry/'+tableName,{...input,operation:'save',...guidedGuard(row,revision)},expected)) return false;
+    if (tableName === 'items') chooseCategory(input.categoryId);
+    if (tableName === 'people' && !row) personEnrolTarget = input.id;
+    selectedRow = guidedMode = undefined;
+    render();
+    status(tableName === 'people' && !row ? 'personSaved' : 'saved');
+  });
+  if (tableName === 'items' && !row) {
+    const category = editor.querySelector('[name="categoryId"]');
+    editor.append(button('useSuggested',() => {
+      const suggestion = nextEquipmentId(category.value);
+      if (!suggestion) { status('noIdSuggestion'); return; }
+      id.querySelector('input').value = suggestion;
+      editedForms.add(editor);
+    },'secondary'));
+  }
+  editor.append(button('cancelEdit',async () => {
+    await cancelCapture();
+    selectedRow = guidedMode = undefined;
+    render();
+  },'secondary'));
+  const body = panel(element('h3',t(row ? 'editExistingRecord' : 'addNewRecord')),editor);
+  body.classList.add('registry-guided');
+  if (row && state.role === 'admin') {
+    const actions = element('div',undefined,'actions registry-remove');
+    for (const action of tableName === 'cards' ? ['suspend','revoke','delete'] : ['suspend','delete']) {
+      actions.append(button(action,async () => {
+        if (!window.confirm(t('registryRemoveConfirm')+' '+t(action)+'?')) return;
+        if (!await registryWrite('registry/'+tableName,{id:row.id,operation:action,...guidedGuard(row,revision)})) return;
+        selectedRow = guidedMode = undefined;
+        render();
+        status('saved');
+      },'secondary'));
+    }
+    body.append(actions);
+  }
+  return body;
+}
+
+function registry() {
+  const reader = readerCompatibility(state);
+  if (reader === 'incompatible' || reader === 'unknown') {
+    return panel(element('p',t('READER_INCOMPATIBLE')),button('settings',() => navigate('connection'),'secondary'));
+  }
+  if (reader === 'legacy') return registryLegacy();
+  const sections = state.role === 'admin' ? Object.keys(guidedSections) : ['courses','activities'];
+  if (!sections.includes(guidedSection)) guidedSection = 'courses';
+  const [tableName,kind] = guidedSections[guidedSection];
+  const tabs = element('div',undefined,'actions registry-tabs');
+  for (const section of sections) {
+    const action = button(section,async () => {
+      if (section === guidedSection || (hasDraft() && !window.confirm(t('registryDiscardDraft')))) return;
+      await cancelCapture();
+      guidedSection = section;
+      selectedRow = guidedMode = personEnrolTarget = importPreview = undefined;
+      render();
+      if (guidedSections[section][0] === 'cards') {
+        const selected = screen.querySelector('.registry-tabs [aria-pressed="true"] .icon-rfid');
+        selected?.classList.add('icon-pressed');
+        selected?.addEventListener('animationend',() => selected.classList.remove('icon-pressed'),{once:true});
+      }
+    },section === guidedSection ? '' : 'secondary');
+    if (guidedSections[section][0] === 'cards') action.prepend(uiIcon('rfid'));
+    action.setAttribute('aria-pressed',String(section === guidedSection));
+    tabs.append(action);
+  }
+  const pending = element('div');
+  pending.id = 'registry-write-check';
+  pending.hidden = true;
+  if (!tableName) return panel(tabs,element('h2',t(guidedSection)),pending,importView('students'),importView('assets'));
+
+  const canCapture = state.role === 'admin' && state.capabilities?.includes('rfid-capture');
+  const parts = [tabs,element('h2',t(guidedSection)),pending];
+  if (capture && !capture.field) {
+    parts.push(enrolment(tableName === 'items' ? 'items' : 'cards',selectedRow));
+    return panel(...parts);
+  }
+  if (personEnrolTarget && canCapture) {
+    parts.push(panel(element('p',t('linkCardPrompt')),
+      button('linkCardNow',() => beginRegistryCapture('cards',{personId:personEnrolTarget})),
+      button('linkCardLater',() => { personEnrolTarget = undefined; render(); },'secondary')));
+  }
+  const toolbar = element('div',undefined,'actions');
+  toolbar.append(button('addNewRecord',async () => {
+    if (hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+    await cancelCapture();
+    selectedRow = personEnrolTarget = undefined;
+    guidedMode = 'create';
+    render();
+    screen.querySelector('[name="id"]')?.focus();
+  }));
+  toolbar.append(button('refreshRegistry',async () => {
+    if (hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+    await refresh(api,true);
+    guidedMode = selectedRow = undefined;
+    render();
+  },'secondary'));
+  parts.push(toolbar);
+  if (guidedMode) parts.push(guidedEditor(tableName,kind,selectedRow));
+  const search = element('input');
+  search.type = 'search';
+  const rows = element('div');
+  const classify = tableName === 'groups' || guidedSection === 'students';
+  const filter = classify ? groupFilters(drawRows) : undefined;
+  const assignment = guidedSection === 'students' ? select('filterAssignment','studentGroup',[
+    ['',t('allHistory')],['yes',t('classifiedStudent')],['no',t('unclassifiedStudent')]]) : undefined;
+  const category = tableName === 'items' ? select('filterCategory','category',[['',t('allHistory')],...options('categories')]) : undefined;
+  for (const control of [assignment,category].filter(Boolean)) {
+    control.querySelector('select').required = false;
+    control.addEventListener('change',drawRows);
+  }
+  function drawRows() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const classified = assignment?.querySelector('select').value;
+    const categoryId = category?.querySelector('select').value;
+    const groupOf = record => tableName === 'groups' ? record : catalogRow('groups',record.groupId);
+    const visible = (catalog?.[tableName] ?? []).filter(record => {
+      const group = classify ? groupOf(record) : undefined;
+      return !record.deleted && (!kind || (record.role ?? record.kind) === kind) && (!filter || filter.matches(group)) &&
+        (!classified || Boolean(group) === (classified === 'yes')) && (!categoryId || categoryId === record.categoryId) &&
+        (!query || [record.id,record.name,record.nameEn,record.courseCode,group?.name,
+          record.personId && displayName('people',record.personId)].some(value => value?.toLocaleLowerCase().includes(query)));
+    });
+    const label = record => {
+      if (guidedSection === 'students') return groupOf(record)?.name ?? t('unclassifiedStudent');
+      if (tableName === 'subjects') return Array.isArray(record.roster) ? t('selectedStudents')+' · '+record.roster.length : t('unassignedRoster');
+      if (tableName === 'items') return t(record.condition ?? 'healthUnknown');
+      return record.revoked ? t('revoked') : record.active === false ? t('suspend') : '—';
+    };
+    rows.replaceChildren(table([...(tableName === 'groups' ? [] : ['id']),'name',guidedSection === 'students' ? 'studentGroup' :
+      tableName === 'subjects' ? 'roster' : tableName === 'items' ? 'condition' : 'operation','registryEdit'],visible.map(record => [
+      ...(tableName === 'groups' ? [] : [record.id]),rowName(record) || displayName('people',record.personId),label(record),
+      button('registryEdit',async () => {
+        if (hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+        await cancelCapture();
+        selectedRow = record;
+        personEnrolTarget = undefined;
+        guidedMode = 'edit';
+        render();
+        screen.querySelector('[name="name"],[name="id"]')?.focus();
+      },'secondary'),
+    ])));
+  }
+  search.addEventListener('input',drawRows);
+  parts.push(labelled('registrySearch',search),...[assignment,category,filter?.filters].filter(Boolean),rows);
+  drawRows();
+  if (canCapture && (tableName === 'items' || tableName === 'cards')) parts.push(enrolment(tableName,selectedRow));
+  if (canCapture && tableName === 'people' && selectedRow?.active !== false && selectedRow) {
+    parts.push(button('linkCardNow',() => beginRegistryCapture('cards',{personId:selectedRow.id}),'secondary'));
+  }
+  if (tableName === 'cards' && state.capabilities?.includes('card-lifecycle')) parts.push(cardReplacement(selectedRow));
+  return panel(...parts);
 }
 function importView(kind) {
   const file = element('input');
@@ -1472,83 +2394,266 @@ function importView(kind) {
     if (preview.rows.length) parts.push(table(['id','name','uid'],preview.rows.map(({row,card}) =>
       [row.id,row.name,row.uid ?? card?.id ?? '—'])));
     if (preview.valid) parts.push(button('commitImport',async () => {
-      await api.request('registry/import/commit',{entity:kind,rows,revision:preview.revision});
-      importPreview = undefined; await refresh(api,true); render(); status('saved');
+      if (!await registryWrite('registry/import/commit',{entity:kind,rows,revision:preview.revision})) return;
+      importPreview = undefined; render(); status('saved');
     }));
   }
   return panel(...parts);
 }
+async function historyDetail(row) {
+  const dialog = element('dialog',undefined,'leave-dialog history-detail');
+  const close = element('button',t('closeDetails'),'secondary');
+  close.type = 'button';
+  close.addEventListener('click',() => dialog.close());
+  dialog.addEventListener('close',() => dialog.remove(),{once:true});
+  const title = element('h2',t(row.kind)+' · '+prettyDate(row.closedAt));
+  title.id = 'history-detail-title';
+  dialog.setAttribute('aria-labelledby',title.id);
+  const content = element('div');
+  dialog.append(title,content,close);
+  const client = api;
+  async function load(offset) {
+    const query = new URLSearchParams({kind:row.kind,roundId:row.id,offset:String(offset)});
+    if (historyScope) {
+      const [key,value] = historyScope.split(':');
+      query.set(key,value);
+    }
+    const reply = await client.request('history?'+query);
+    if (client !== api) return;
+    const detail = reply.history.find(entry => entry.id === row.id) ?? row;
+    const returning = row.kind === 'loans' && row.action === 'return';
+    const headings = ['name','items','checkIn',...(returning ? ['returnCondition'] : [])];
+    const records = (detail.records ?? []).map(scan => [
+      scan.personId ? displayName('people',scan.personId) : '—',
+      scan.itemId ? displayName('items',scan.itemId) : '—',prettyDate(scan.at),
+      ...(returning ? [t(scan.returnCondition === 'ok' ? 'returnNormal' :
+        scan.returnCondition === 'damaged' ? 'returnDamaged' : 'healthUnknown')] : []),
+    ]);
+    const evidence = detail.archived && reachable
+      ? t('backupDelivered')+(knownDate(detail.backupAcknowledgedAt) ? ' · '+prettyDate(detail.backupAcknowledgedAt) : '')
+      : t('healthUnknown');
+    const workflowSummary = row.kind === 'inventory' ? t('found')+' · '+(detail.found ?? '—')+' / '+
+      (detail.expectedCount ?? detail.expected?.length ?? '—') : row.kind === 'attendance' ?
+        displayName('subjects',detail.subjectId)+' · '+detail.occurrence : t(row.action);
+    content.replaceChildren(element('p',workflowSummary),element('p',t('teacher')+' · '+displayName('people',detail.teacherId)),
+      element('p',t('saved')+' · '+evidence),table(headings,records));
+    if (reply.nextOffset != null && reply.history.some(entry => entry.id === row.id)) content.append(
+      button('nextHistory',() => load(reply.nextOffset),'secondary'));
+  }
+  await load(0);
+  if (client !== api) return;
+  document.body.append(dialog);
+  dialog.showModal();
+}
 function historyView() {
-  const choices = [['',t('allHistory')],
+  const scopes = [['',t('allHistory')],
     ...options('people').map(([id,label]) => ['personId:'+id,label+' · '+id]),
     ...options('items').map(([id,label]) => ['itemId:'+id,label+' · '+id])];
-  const scope = select('scope','historyScope',choices,historyScope);
+  const scope = select('scope','historyScope',scopes,historyScope);
   scope.querySelector('select').required = false;
-  const lookup = form([scope],'filter',async data => {
-    historyScope = data.get('scope'); historyOffset = 0; await updateView();
-  });
-  const scans = historyScope ? (history?.history ?? []).flatMap(round => round.records.map(row => [
-    t(round.kind), displayName('people',row.personId),displayName('items',row.itemId),prettyDate(row.at),
-  ])) : [];
-  const args = [
-    lookup,
-    table(['kind','action','teacher','count','closedAt'],(history?.history ?? []).slice().reverse().map(row => [
-      t(row.kind), row.action ? t(row.action) : '—',displayName('people',row.teacherId),row.recordCount ?? row.records.length,prettyDate(row.closedAt),
-    ])),
-    ...(historyScope ? [table(['kind','name','items','checkIn'],scans)] : []),
-    ...(history?.nextOffset != null ? [button('nextHistory',async () => {
+  const lookup = form([select('kind','kind',choices(['attendance','loans','inventory']),historyType),scope],
+    'filter',async data => {
+      historyType = data.get('kind'); historyScope = data.get('scope');
+      historyOffset = 0; await updateView();
+    });
+  const rows = (history?.history ?? []).filter(row => row.kind === historyType);
+  return panel(lookup,table(['action','teacher','count','closedAt','historyDetails'],rows.slice().reverse().map(row => [
+      row.action ? t(row.action) : '—',displayName('people',row.teacherId),
+      row.recordCount ?? row.records.length,prettyDate(row.closedAt),
+      button('historyDetails',() => historyDetail(row),'secondary'),
+    ])),...(history?.nextOffset != null ? [button('nextHistory',async () => {
       historyOffset = history.nextOffset; await updateView();
     },'secondary')] : []),
-    element('h2',t('outstanding')),table(['items','borrower','checkIn'],(history?.loans ?? []).map(row => [
-      displayName('items',row.itemId),displayName('people',row.personId),prettyDate(row.at),
-    ]))];
-  return panel(...args);
+    ...(historyType === 'loans' ? [element('h2',t('outstanding')),table(['items','borrower','checkIn'],
+      (history?.loans ?? []).map(row => [displayName('items',row.itemId),displayName('people',row.personId),prettyDate(row.at)]))] : []));
+}
+const wholeMinutes = seconds => Math.floor(Math.max(0,seconds)/60);
+function activityDuration(seconds) {
+  const minutes = wholeMinutes(seconds);
+  return Math.floor(minutes/60)+' '+t('hourUnit')+' '+minutes%60+' '+t('minuteUnit');
 }
 function reportView() {
+  const all = (name,caption,rows) => {
+    const field = select(name,caption,[['',t('allHistory')],...rows],filter[name] ?? '');
+    field.querySelector('select').required = false;
+    return field;
+  };
   const filters = form([input('year','year',filter.year ?? '', 'number',true),
-    input('term','term',filter.term ?? '', 'number',true)],'filter',async data => {
-    filter = Object.fromEntries([...data].filter(([,value]) => value));
-    await updateView();
+    input('term','term',filter.term ?? '', 'number',true),all('subjectId','subject',options('subjects')),
+    all('personId','name',options('people'))],'filter',async data => {
+    const next = Object.fromEntries([...data].filter(([,value]) => value));
+    const year = Number(next.year),term = Number(next.term);
+    if (next.year && (!Number.isInteger(year) || year < 2000 || year > 2999) ||
+        next.term && (!Number.isInteger(term) || term < 1 || term > 3)) throw new Error('INVALID_TERM');
+    const reload = filter.year !== next.year || filter.term !== next.term || !report;
+    filter = next;
+    reportPage = 0;
+    if (reload) {
+      report = undefined;
+      render();
+      await updateView();
+    } else render();
   });
-  const rows = (report?.attendance ?? []).flatMap(round => [
-    ...round.present.map(row => [round.subjectName,round.occurrence,row.name,row.late ? t('late') : t('present'),
-      prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : (row.durationSeconds / 60).toFixed(1),round.roundId ?? '—']),
-    ...round.absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—',round.roundId ?? '—']),
-  ]);
+  const person = id => !filter.personId || filter.personId === id;
+  const subject = id => !filter.subjectId || filter.subjectId === id;
+  const rounds = (report?.attendance ?? []).filter(round => subject(round.subjectId));
+  const totals = new Map();
+  let inCount = 0, knownInCount = 0, pairedCount = 0, absentCount = 0;
+  const withoutRoster = rounds.filter(round => round.rosterKnown === false);
+  const rows = rounds.flatMap(round => {
+    const present = round.present.filter(row => person(row.personId));
+    const absent = round.absent.filter(person);
+    inCount += present.length;
+    if (round.rosterKnown !== false) knownInCount += present.length;
+    absentCount += absent.length;
+    const activity = (round.subjectKind ?? catalogRow('subjects',round.subjectId)?.kind) === 'activity';
+    for (const row of present) {
+      if (row.out) pairedCount++;
+      if (activity && row.durationSeconds != null) {
+        totals.set(row.personId,(totals.get(row.personId) ?? 0)+row.durationSeconds);
+      }
+    }
+    return [
+      ...present.map(row => [round.subjectName,round.occurrence,row.name,row.late ? t('late') : t('present'),
+        prettyDate(row.at),prettyDate(row.out),row.durationSeconds == null ? '—' : wholeMinutes(row.durationSeconds),round.roundId ?? '—']),
+      ...absent.map(id => [round.subjectName,round.occurrence,displayName('people',id),t('absent'),'—','—','—',round.roundId ?? '—']),
+    ];
+  });
+  const unmatched = (report?.unmatchedExits ?? []).filter(row => subject(row.subjectId) && person(row.personId));
+  const activityHours = filter.subjectId ? [...totals].map(([personId,durationSeconds]) => ({personId,durationSeconds})) :
+    (report?.activityHours ?? []).filter(row => person(row.personId));
   const exportRows = [[...['type','subject','reportOccurrence','name','recordStatus','checkIn','checkOut','minutes','reportRoundId'].map(t)],
     ...rows.map(row => [t('attendance'),...row]),
-    ...(report?.unmatchedExits ?? []).map(row => [t('unmatched'),displayName('subjects',row.subjectId),row.occurrence,
+    ...withoutRoster.map(round => [t('attendance'),round.subjectName,round.occurrence,'—',
+      t('unassignedRoster'),'—','—','—',round.roundId ?? '—']),
+    ...unmatched.map(row => [t('unmatched'),displayName('subjects',row.subjectId),row.occurrence,
       displayName('people',row.personId),'—','—',prettyDate(row.at),'—',row.roundId ?? '—']),
-    ...(report?.activityHours ?? []).map(row => [t('hours'),'—','—',displayName('people',row.personId),
-      '—','—','—',row.hours.toFixed(2),'—']),
+    ...activityHours.map(row => [t('hours'),'—','—',displayName('people',row.personId),
+      '—','—','—',activityDuration(row.durationSeconds ?? Math.round(row.hours*3600000)/1000),'—']),
   ];
   const exports = element('div',undefined,'actions');
-  exports.append(button('exportXlsx',() => download(workbook(exportRows),'campus-rfid-report.xlsx',xlsxType),'secondary'),
-    button('exportPdf',async () => download(await reportPdf(t('reports'),exportRows),'campus-rfid-report.pdf','application/pdf'),'secondary'));
-  return panel(filters,attendanceCounts(report?.checkInCount,report?.checkOutCount),exports,
-    table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],rows.map(row => row.slice(0,-1))),
-    element('h2',t('unmatched')),table(['subject','occurrence','name','checkOut'],(report?.unmatchedExits ?? []).map(row => [
+  const checkedDownload = async (format,name,mime) => {
+    const epoch = api.dataEpoch;
+    if (epoch) {
+      const current = await refresh();
+      if (!current || current.registryEpoch !== epoch || current.resetPending) throw new Error('DATA_EPOCH_CHANGED');
+    }
+    download(await format(),name,mime);
+  };
+  exports.append(button('exportXlsx',() => checkedDownload(() => workbook(exportRows),'campus-rfid-report.xlsx',xlsxType),'secondary'),
+    button('exportCsv',() => checkedDownload(() => csv(exportRows),'campus-rfid-report.csv','text/csv;charset=utf-8'),'secondary'),
+    button('exportPdf',() => checkedDownload(() => reportPdf(t('reports'),exportRows),'campus-rfid-report.pdf','application/pdf'),'secondary'));
+  const size = 100;
+  const length = Math.max(rows.length,unmatched.length,activityHours.length);
+  reportPage = Math.min(reportPage,Math.floor(Math.max(0,length-1)/size));
+  const slice = entries => entries.slice(reportPage*size,(reportPage+1)*size);
+  const paging = element('div',undefined,'actions');
+  if (reportPage) paging.append(button('previousItems',() => { reportPage--; render(); },'secondary'));
+  if ((reportPage+1)*size < length) paging.append(button('nextItems',() => { reportPage++; render(); },'secondary'));
+  const scoped = Boolean(filter.subjectId || filter.personId);
+  const count = knownInCount+absentCount;
+  const rate = count ? Math.round(100*knownInCount/count) : undefined;
+  const rateLabel = element('p',t('attendanceRate')+' · '+(rate === undefined ? '—' : rate+'%'));
+  if (rate !== undefined) {
+    const progress = element('progress');
+    progress.setAttribute('aria-label',t('attendanceRate'));
+    progress.max = count;
+    progress.value = knownInCount;
+    rateLabel.append(progress);
+  }
+  return panel(filters,attendanceCounts(scoped ? inCount : report?.checkInCount,
+    scoped ? pairedCount+unmatched.length : report?.checkOutCount),rateLabel,
+    ...(withoutRoster.length ? [element('p',t('reportRosterUnknown'))] : []),...(report ? [exports] : []),paging,
+    table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],slice(rows).map(row => row.slice(0,-1))),
+    element('h2',t('unmatched')),table(['subject','occurrence','name','checkOut'],slice(unmatched).map(row => [
       displayName('subjects',row.subjectId),row.occurrence,displayName('people',row.personId),prettyDate(row.at),
     ])),
-    element('h2',t('hours')),table(['name','hours'],(report?.activityHours ?? []).map(row => [
-      displayName('people',row.personId),row.hours.toFixed(2),
+    element('h2',t('hours')),table(['name','hours'],slice(activityHours).map(row => [
+      displayName('people',row.personId),activityDuration(row.durationSeconds ?? Math.round(row.hours*3600000)/1000),
     ])));
 }
+function backupEvidence(sessionOnly = false) {
+  const summary = element('p',undefined,'backup-evidence');
+  summary.dataset.backupEvidence = sessionOnly ? 'local' : 'summary';
+  return summary;
+}
+function updateBackupEvidence() {
+  const sync = state?.sync;
+  for (const notice of screen.querySelectorAll('[data-backup-evidence]')) {
+    const local = notice.dataset.backupEvidence === 'local';
+    notice.hidden = local && !lastLocalSave;
+    if (notice.hidden) continue;
+    if (local) {
+      const phase = reachable && sync?.tracked?.id === lastLocalSave ? sync.tracked.phase : 'unknown';
+      const labels = {queued:'backupQueued',sending:'backupSending',retry:sync?.phase === 'failed' ? 'BACKUP_PENDING' : 'backupRetryWait',
+        acknowledged:'backupDelivered',unknown:'healthUnknown'};
+      notice.textContent = t('saved')+' · '+t(labels[phase] ?? 'healthUnknown');
+    } else {
+      const phase = !reachable || !sync ? 'healthUnknown' : sync.sending ? 'backupSending' :
+        sync.phase === 'failed' ? 'BACKUP_PENDING' : sync.phase === 'paused' ? 'backupPaused' :
+        sync.retryInSeconds > 0 ? 'backupRetryWait' : sync.pending > 0 ? 'backupQueued' : 'healthQueueEmpty';
+      notice.textContent = t(phase)+' · '+t('pending')+' '+(reachable ? sync?.pending ?? '—' : '—')+
+        ' · '+t('acknowledged')+' '+(sync?.acknowledged ?? '—');
+    }
+  }
+  for (const notice of screen.querySelectorAll('[data-backup-time]')) {
+    const at = sync?.lastAcknowledgedAt;
+    notice.textContent = t('lastBackup')+' · '+(knownDate(at) ? prettyDate(at) : t('timeUnknown'));
+  }
+  const progress = screen.querySelector('[data-manual-backup-progress]');
+  if (progress) {
+    const total = sync?.total;
+    progress.hidden = !reachable || !Number.isSafeInteger(total) || total <= 0;
+    if (!progress.hidden) {
+      const {bar,label} = progress;
+      bar.max = total;
+      bar.value = sync.delivered;
+      label.textContent = t('acknowledged')+' '+sync.delivered+' / '+total+' · '+t('backupFailedCount')+' '+sync.failed;
+    }
+    const warning = screen.querySelector('[data-manual-backup-warning]');
+    warning.hidden = !reachable || !(sync?.pending >= 20 ||
+      (state.storage?.limit > 0 && state.storage.bytes / state.storage.limit >= 0.8) ||
+      (state.storage?.filesystemCapacity > 0 && state.storage.filesystemBytes / state.storage.filesystemCapacity >= 0.8));
+    const start = screen.querySelector('[data-manual-backup-start]');
+    start.disabled = !reachable || sync?.sending || !sync?.pending || Boolean(state.session || capture || sessionRecovery || registryUncertain);
+    start.textContent = t(sync?.phase === 'failed' ? 'retry' : 'backupAll');
+  }
+  if (!flash.hidden && flash.dataset.message === 'backupRequested' && reachable && sync?.pending === 0) flash.hidden = true;
+}
 function backup() {
-  const counts = element('div',undefined,'metrics');
-  counts.append(element('p',t('pending')+' · '+state.sync.pending),element('p',t('acknowledged')+' · '+state.sync.acknowledged));
-  return panel(counts,backupTimestamp(),button('retry',async () => {
-    const result = await api.request('sync/retry',{}); await refresh(); render();
-    status(result.error ?? (result.pending ? 'BACKUP_PENDING' : 'acknowledged'),Boolean(result.error || result.pending));
-  }));
+  const manual = state.capabilities?.includes('manual-backup');
+  const start = button(manual ? 'backupAll' : 'retry',async () => {
+    if (state.session || capture || sessionRecovery || registryUncertain) {
+      if (manual) throw new Error('BACKUP_NOT_IDLE');
+    }
+    const result = await api.request(manual ? 'sync/start' : 'sync/retry',{});
+    if (manual && result.scheduled) state.sync = {...state.sync,sending:true,phase:'running',total:result.pending,delivered:0,failed:0};
+    status(result.scheduled === true ? manual ? 'backupStarted' : 'backupRequested' : 'healthQueueEmpty');
+    wakeEventPoll?.();
+    updateBackupEvidence();
+  });
+  if (!manual) return panel(backupEvidence(),backupEvidence(true),backupTimestamp(),start);
+  start.dataset.manualBackupStart = '';
+  const progress = element('div');
+  progress.dataset.manualBackupProgress = '';
+  progress.bar = element('progress');
+  progress.bar.setAttribute('aria-label',t('backupProgress'));
+  progress.label = element('p');
+  progress.append(progress.bar,progress.label);
+  const warning = element('p',t('backupCapacity'));
+  warning.dataset.manualBackupWarning = '';
+  return panel(backupEvidence(),backupEvidence(true),backupTimestamp(),progress,warning,start);
 }
 function backupTimestamp() {
-  const last = state?.sync?.lastAcknowledgedAt;
-  return element('p',t('lastBackup')+' · '+(knownDate(last) ? prettyDate(last) : t('timeUnknown')),'muted');
+  const time = element('p',undefined,'muted');
+  time.dataset.backupTime = '';
+  return time;
 }
 function decoratedButton(key, label, run, style, iconStyle) {
-  const out = button(key,run,style);
+  const out = button(key,() => run(out),style);
   const icon = uiIcon(key === 'connection' ? 'settings' : key,iconStyle);
+  icon.dataset.routeIcon = key;
+  out.dataset.destination = key;
   out.replaceChildren(icon,element('span',t(label)));
   return out;
 }
@@ -1562,15 +2667,15 @@ function deviceHealth() {
   const list = element('ul',undefined,'device-health');
   const add = (name,value,tone = 'unknown') => {
     const item = element('li',undefined,'health-line');
+    if (name === 'healthDevice') item.dataset.readerHealth = '';
     const dot = element('span',undefined,'health-dot '+tone);
     dot.setAttribute('aria-hidden','true');
     item.append(dot,element('strong',t(name)),element('span',t(value),'health-value'));
     list.append(item);
   };
 
-  const connecting = pendingReconnect || (profileSwitching && !api);
-  add('healthDevice',connecting ? 'reconnecting' : reachable ? 'connected' : 'offlineDevice',
-    connecting ? 'waiting' : reachable ? 'ready' : 'problem');
+  const connection = connectionLabel();
+  add('healthDevice',connection,connectionTone(connection));
 
   const device = reachable ? state?.device : undefined;
   if (device?.provisioning === 'softap') add('healthNetwork','healthWifiSetup','waiting');
@@ -1584,7 +2689,9 @@ function deviceHealth() {
 
   const sync = reachable ? state?.sync : undefined;
   const backupName = state?.simulator ? 'backup' : 'healthSheets';
-  if (sync?.pending > 0) add(backupName,'pending','waiting');
+  if (sync?.sending) add(backupName,'backupSending','waiting');
+  else if (sync?.retryInSeconds > 0) add(backupName,'backupRetryWait','waiting');
+  else if (sync?.pending > 0) add(backupName,'pending','waiting');
   else if (sync?.pending === 0 && sync.acknowledged > 0) add(backupName,'healthBackupAcknowledged','ready');
   else if (sync?.pending === 0) add(backupName,'healthQueueEmpty');
   else add(backupName,'healthUnknown');
@@ -1592,18 +2699,13 @@ function deviceHealth() {
 }
 
 function home() {
-  const controls = element('div',undefined,'actions');
-  controls.append(button(api ? 'deviceConnection' : 'setupStart',() => navigate(api ? 'connection' : 'setup'),'secondary'));
-  if (!api && !pendingReconnect && !profileSwitching && savedOperator()?.auto) {
-    controls.append(button('profileReconnect',() => connectProfile(savedOperator()),'secondary'));
-  }
-  const banner = panel(element('h2',t('deviceConnection')),
-    ...(api || pendingReconnect ? [] : [element('p',t('connectFirst'),'muted')]), controls);
-  banner.classList.add('banner');
   const body = element('div');
+  if (!api && !pendingReconnect) {
+    body.append(panel(element('p',t('homeSetupHint')),button('setupStart',() => navigate('setup'),'secondary')));
+  }
   const tiles = element('div',undefined,'tiles');
-  for (const key of modules) tiles.append(decoratedButton(key,key,() => navigate(key),'tile '+key,'module-icon'));
-  body.append(banner,deviceHealth());
+  for (const key of modules) tiles.append(decoratedButton(key,key,trigger => navigate(key,trigger),'tile '+key,'module-icon'));
+  body.append(deviceHealth());
   if (state?.session) {
     const session = state.session;
     const responsible = element('p',undefined,'count-icon');
@@ -1620,15 +2722,44 @@ function home() {
   counts.append(stat(state.outstandingLoans ?? 0,'outstanding'),
     stat(state.sync.pending,'pending'),stat(state.sync.acknowledged,'acknowledged'));
   if (state.session) counts.append(stat(state.session.recordCount ?? state.session.records?.length ?? 0,'activeCount'));
-  body.append(panel(element('h2',t('deviceSummary')),counts,backupTimestamp(),button('backup',() => navigate('backup'),'secondary')));
+  body.append(panel(element('h2',t('deviceSummary')),counts,backupEvidence(),backupEvidence(true),backupTimestamp(),decoratedButton('backup','backup',trigger => navigate('backup',trigger),'secondary','button-icon')));
   return body;
 }
+function connectionLabel() {
+  if (!navigator.onLine) return 'offlineDevice';
+  if (pendingReconnect || reconnectProbe || profileSwitching) return 'reconnecting';
+  return reachable ? 'connected' : api ? 'connectionStale' : 'offlineDevice';
+}
+function connectionTone(label) {
+  return label === 'connected' ? 'ready' : label === 'offlineDevice' ? 'problem' : 'waiting';
+}
+function compatibility() {
+  if (!api || !reachable || !navigator.onLine) return 'unknown';
+  const mode = readerCompatibility(state);
+  return epochUnverified && mode !== 'incompatible' ? 'unknown' : mode;
+}
+
 function updateWorkConnection() {
+  const compatibilityBadge = document.querySelector('#reader-compatibility');
+  const mode = compatibility();
+  const caption = {unknown:'readerUnknown',incompatible:'readerIncompatible',compatible:'readerCompatible',legacy:'readerLegacy'}[mode];
+  if (compatibilityBadge.dataset.mode !== mode || compatibilityBadge.textContent !== t(caption)) {
+    compatibilityBadge.dataset.mode = mode;
+    compatibilityBadge.textContent = t(caption);
+    compatibilityBadge.title = t(mode === 'incompatible' ? 'READER_INCOMPATIBLE' :
+      mode === 'unknown' ? 'READER_UNVERIFIED' : caption);
+  }
+  const label = connectionLabel();
   const mark = document.querySelector('#work-connection');
-  if (!mark) return;
-  mark.textContent = t(pendingReconnect || profileSwitching ? 'reconnecting' : reachable ? 'connected' :
-    api ? 'connectionStale' : 'offlineDevice');
-  mark.classList.toggle('stale',!reachable);
+  if (mark) {
+    mark.textContent = t(label);
+    mark.classList.toggle('stale',label !== 'connected');
+  }
+  const health = screen.querySelector('[data-reader-health]');
+  if (health) {
+    health.querySelector('.health-value').textContent = t(label);
+    health.querySelector('.health-dot').className = 'health-dot '+connectionTone(label);
+  }
 }
 function render() {
   const activeSearch = document.activeElement?.hasAttribute('data-equipment-search') ? document.activeElement : null;
@@ -1639,21 +2770,29 @@ function render() {
   const role = document.querySelector('#current-role');
   role.hidden = !api;
   role.textContent = api ? t(state.role === 'admin' ? 'roleAdmin' : 'roleTeacher') : '';
+  const update = document.querySelector('#shell-update');
+  update.textContent = t('shellUpdate');
   const nav = document.querySelector('#nav');
-  nav.replaceChildren(...['home',...modules,...pages.slice(1)].map(key => {
-    const link = decoratedButton(key,key === 'connection' ? 'settings' : key,() => navigate(key),undefined,'nav-icon');
-    if (modules.includes(key)) link.classList.add('desktop-module');
-    if (key === page || key === 'connection' && ['backup','setup'].includes(page)) link.setAttribute('aria-current','page');
-    return link;
-  }));
+  if (!nav.childElementCount) nav.append(...dock.map(key =>
+    decoratedButton(key,key === 'connection' ? 'settings' : key,trigger => navigate(key,trigger),'dock-link','nav-icon')));
+  const selected = dock.includes(page) ? page : subRoutes.has(page) ? 'connection' : 'home';
+  nav.dataset.selected = selected;
+  for (const link of nav.children) {
+    const key = link.dataset.destination;
+    link.lastElementChild.textContent = t(key === 'connection' ? 'settings' : key);
+    if (key === selected) link.setAttribute('aria-current','page');
+    else link.removeAttribute('aria-current');
+  }
   const view = {home,connection,setup:firstSetup,registry,history:historyView,reports:reportView,backup};
   let body;
   if (!api && !['home','connection','setup'].includes(page)) body = panel(element('p',t('connectFirst')),button('setupStart',() => navigate('setup')));
+  else if (page === 'registry' && readerCompatibility(state) === 'incompatible') body = registry();
   else if (api && catalogPages.has(page) && !catalog) body = catalogLoading
     ? panel(element('p',t('catalogLoading')))
     : panel(button('catalogLoad',showPageData));
   else if (['attendance','loans','inventory'].includes(page)) body = workflows(page);
   else body = view[page]();
+  body.classList.add('page-body');
   const heading = element('h1',t(page === 'connection' ? 'settings' : page === 'setup' ? 'setupStart' : page));
   if (page === 'home') screen.replaceChildren(heading,body);
   else {
@@ -1662,16 +2801,21 @@ function render() {
     back.type = 'button';
     const arrow = element('span','←');
     arrow.setAttribute('aria-hidden','true');
-    back.append(arrow,element('span',t('back')));
+    back.setAttribute('aria-label',t('back'));
+    back.append(arrow);
     back.addEventListener('click',event => { if (event.detail <= 1) backWithinApp(); });
     const connectionMark = element('span',undefined,'work-connection');
     connectionMark.id = 'work-connection';
     connectionMark.setAttribute('role','status');
-    title.append(back,heading,connectionMark);
-    screen.replaceChildren(title,body);
+    const icon = uiIcon(page === 'connection' ? 'settings' : page === 'setup' ? 'wifi' : page,'toolbar-icon');
+    icon.dataset.routeIcon = 'toolbar-'+page;
+    title.append(back,heading,icon);
+    screen.replaceChildren(title,connectionMark,body);
   }
   updateSessionRecovery();
+  updateRegistryRecovery();
   updateWorkConnection();
+  updateBackupEvidence();
   if (selection) {
     const search = screen.querySelector('[data-equipment-search]');
     search?.focus({preventScroll:true});
@@ -1681,11 +2825,27 @@ function render() {
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th';
   localStorage.setItem('campus-language',language);
-  if (!flash.hidden) flash.textContent = flash.classList.contains('error') ? errorText(flash.dataset.message) : t(flash.dataset.message);
+  if (!flash.hidden) status(flash.dataset.message,flash.classList.contains('error'),Number(flash.dataset.httpStatus) || undefined);
   render();
 });
 document.addEventListener('visibilitychange',() => {
   if (document.hidden) backgroundRequest?.controller.abort();
+  else wakeEventPoll?.();
+});
+window.addEventListener('offline',() => {
+  backgroundRequest?.controller.abort();
+  reachable = false;
+  updateWorkConnection();
+  redrawEquipment?.();
+  updateBackupEvidence();
+  if (page === 'home') render();
+});
+window.addEventListener('online',() => {
+  if (api) wakeEventPoll?.();
+  else if (launchRetry) {
+    clearTimeout(launchRetry);
+    void reconnectOnLaunch(true);
+  }
 });
 window.addEventListener('beforeinstallprompt',event => {
   event.preventDefault();
@@ -1715,4 +2875,10 @@ document.addEventListener('click',event => {
 },{capture:true});
 render();
 void reconnectOnLaunch();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').then(registration => {
+  const announce = () => {
+    if (registration.waiting && navigator.serviceWorker.controller) document.querySelector('#shell-update').hidden = false;
+  };
+  announce();
+  registration.addEventListener('updatefound',() => registration.installing?.addEventListener('statechange',announce));
+}).catch(() => {});
