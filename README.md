@@ -1,8 +1,8 @@
 # Campus RFID PWA
 
-[Open Campus RFID v25](https://kpj3com-hub.github.io/CampusRFID-PWA/)
+[Open Campus RFID on GitHub Pages](https://kpj3com-hub.github.io/CampusRFID-PWA/)
 
-Check **v25** and the reader compatibility indicator in the app header. If an older version is still open, finish active work, close all tabs and installed windows of Campus RFID, then open the link again. Use your existing QR and trust the administrator’s CA through your device settings.
+Check **v26** and the reader compatibility indicator in the app header. If an older version is still open, finish active work, close all tabs and installed windows of Campus RFID, then open the link again. Use your existing QR and trust the administrator’s CA through your device settings.
 
 Use Campus RFID in Android Chrome, iOS Safari/Home Screen or Windows Edge/Chrome. Open it once over HTTPS with Internet access and allow the service worker to cache its app shell before relying on offline launch. Install the device's private CA from a trusted administrator and grant local-network access if prompted. Connect using the hostname on the device certificate. A QR or profile file from the administrator supplies the hostname and credential, or enter both manually. Treat QR and profile files as confidential. iOS requires system trust for the CA. A verified Operator QR connection is saved automatically in this browser for the next launch. Administrator access is temporary.
 

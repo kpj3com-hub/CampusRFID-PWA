@@ -1,5 +1,5 @@
 const scope = new URL(self.registration.scope);
-const generation = 'campus-shell-v25';
+const generation = 'campus-shell-v26';
 const cacheName = scope.pathname === '/' ? generation : generation+':'+scope.pathname;
 const shell = ['./','./index.html','./styles.css','./app.js','./setup.js','./transport.js','./i18n.js','./files.js','./fflate.js','./jsQR.js','./profile.js','./qr-camera.js','./report-data.js','./report-engine.js','./report-worker.js',
   './academic-reference.js','./compatibility.js','./menu-ui.js','./manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png',
@@ -10,7 +10,7 @@ const allowed = new Map();
 for (const file of shell) {
   const url = new URL(file,scope);
   const key = url.href;
-  if (versioned.has(file)) url.search = '?v25';
+  if (versioned.has(file)) url.search = '?v26';
   allowed.set(key,url.href);
   allowed.set(url.href,url.href);
 }

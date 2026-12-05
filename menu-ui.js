@@ -32,14 +32,14 @@ export function stopIconFlight() {
 }
 
 export function takeIcon(source) {
-  if (reduced.matches || !source) return;
+  if (reduced.matches || !source || source.closest('#nav')) return;
   const box = source.getBoundingClientRect();
   if (box.width && box.height) return {box,icon:source.cloneNode(true)};
 }
 
 export function flyIcon(from,target) {
   stopIconFlight();
-  if (!from || !target || reduced.matches || !target.animate) return;
+  if (!from || !target || target.closest('#nav') || reduced.matches || !target.animate) return;
   const to = target.getBoundingClientRect();
   if (!to.width || !to.height) return;
   const {box,icon} = from;
@@ -72,3 +72,113 @@ export function flyIcon(from,target) {
 function cancelForLayout() { stopIconFlight(); }
 window.addEventListener('resize',cancelForLayout);
 reduced.addEventListener?.('change',cancelForLayout);
+
+/* One persistent orb, one rail. No dock item participates in menu flights. */
+const dockStates = new WeakMap();
+function dockGeometry(state) {
+  const {nav,links} = state;
+  const box = nav.getBoundingClientRect();
+  if (!box.width) return;
+  const index = Math.max(0,links.findIndex(link => link.dataset.destination === state.selected));
+  const centers = links.map(link => {
+    const b = link.getBoundingClientRect();
+    return b.left + b.width/2 - box.left;
+  });
+  return {w:box.width,index,centers};
+}
+function drawDock(state,position,bounce=0,angle=0) {
+  const g = dockGeometry(state);
+  if (!g) return;
+  const {w} = g;
+  const c = position*w, h=100, top=29;
+  const radius = Math.min(22,w/14);
+  const size = Math.min(48,Math.max(24,w/4-14));
+  const left = Math.min(65,Math.max(0,c-radius));
+  const right = Math.min(65,Math.max(0,w-radius-c));
+  const depth = size/2+8;
+  state.rail.setAttribute('viewBox','0 0 '+w+' '+h);
+  state.path.setAttribute('d',[
+    'M 0 '+(top+radius),'Q 0 '+top+' '+radius+' '+top,
+    'L '+(c-left)+' '+top,
+    'C '+(c-left*.55)+' '+top+' '+(c-left*.7)+' '+(top+depth)+' '+c+' '+(top+depth),
+    'C '+(c+right*.7)+' '+(top+depth)+' '+(c+right*.55)+' '+top+' '+(c+right)+' '+top,
+    'L '+(w-radius)+' '+top,'Q '+w+' '+top+' '+w+' '+(top+radius),
+    'L '+w+' '+(h-radius),'Q '+w+' '+h+' '+(w-radius)+' '+h,
+    'L '+radius+' '+h,'Q 0 '+h+' 0 '+(h-radius),'Z'
+  ].join(' '));
+  state.orb.style.width = state.orb.style.height = size+'px';
+  state.orb.style.left = c+'px';
+  state.orb.style.top = (top+2)+'px';
+  state.orb.style.transform = 'translate(-50%,calc(-50% + '+bounce+'px))';
+  state.surface.style.transform = 'rotate('+angle+'deg)';
+}
+function createDock(nav) {
+  const rail = document.createElementNS(svgNamespace,'svg');
+  rail.setAttribute('class','dock-rail');
+  rail.setAttribute('aria-hidden','true');
+  const path = document.createElementNS(svgNamespace,'path');
+  rail.append(path);
+  const orb = document.createElement('div');
+  orb.className = 'dock-orb';
+  orb.setAttribute('aria-hidden','true');
+  const surface = document.createElement('div');
+  surface.className = 'dock-surface';
+  const symbol = document.createElement('div');
+  symbol.className = 'dock-symbol';
+  orb.append(surface,symbol);
+  nav.prepend(rail);
+  nav.append(orb);
+  const state = {nav,rail,path,orb,surface,symbol,links:[...nav.querySelectorAll('.dock-link')],
+    selected:undefined,pos:undefined,y:0,angle:0,frame:0};
+  const settle = () => {
+    cancelAnimationFrame(state.frame);
+    state.frame=0;
+    const g=dockGeometry(state);
+    if (!g || state.selected===undefined) return;
+    state.pos=g.centers[g.index]/g.w;
+    state.y=0;
+    drawDock(state,state.pos,0,state.angle);
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    state.observer = new ResizeObserver(settle);
+    state.observer.observe(nav);
+  } else window.addEventListener('resize',settle);
+  reduced.addEventListener?.('change',settle);
+  return state;
+}
+export function updateDock(nav,selected) {
+  let state=dockStates.get(nav);
+  if (!state) {
+    state=createDock(nav);
+    dockStates.set(nav,state);
+  }
+  if (state.selected===selected) return;
+  const previous=state.selected;
+  state.selected=selected;
+  state.orb.dataset.selected=selected;
+  const icon=menuIcon(selected==='connection'?'settings':selected,'dock-orb-icon');
+  if (icon) state.symbol.replaceChildren(icon);
+  const g=dockGeometry(state);
+  if (!g) return;
+  const to=g.centers[g.index]/g.w;
+  cancelAnimationFrame(state.frame);
+  state.frame=0;
+  if (previous===undefined || reduced.matches || state.pos===undefined) {
+    state.pos=to;state.y=0;
+    drawDock(state,to,0,state.angle);
+    return;
+  }
+  const from=state.pos, initialY=state.y, initialAngle=state.angle, start=performance.now();
+  const size=Math.min(48,Math.max(24,g.w/4-14));
+  function step(now) {
+    const t=Math.min(1,Math.max(0,(now-start)/480));
+    const roll=Math.min(1,t/.8), ease=roll*roll*(3-2*roll);
+    state.pos=from+(to-from)*ease;
+    state.y=initialY*(1-t)-(t<.55?0:6*Math.sin(Math.PI*(t-.55)/.45));
+    state.angle=initialAngle+(to-from)*g.w/(size/2)*180/Math.PI*ease;
+    if(t===1){state.pos=to;state.y=0;}
+    drawDock(state,state.pos,state.y,state.angle);
+    state.frame=t<1?requestAnimationFrame(step):0;
+  }
+  state.frame=requestAnimationFrame(step);
+}

@@ -1,11 +1,11 @@
-import {HttpTransport} from './transport.js?v25';
-import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v25';
-import {menuIcon,takeIcon,flyIcon,stopIconFlight} from './menu-ui.js?v25';
+import {HttpTransport} from './transport.js?v26';
+import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v26';
+import {menuIcon,takeIcon,flyIcon,stopIconFlight,updateDock} from './menu-ui.js?v26';
 import {forgetReportSnapshot,loadClientReport} from './report-data.js';
 import {parseProfile,verifyProfile,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
-import {copy} from './i18n.js?v25';
+import {copy} from './i18n.js?v26';
 import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js';
 import {kicecReference} from './academic-reference.js';
 
@@ -274,11 +274,11 @@ function table(headers, rows) {
     for (const [index,value] of row.entries()) {
       const cell = line.insertCell();
       cell.setAttribute('role','cell');
-      const label = element('span',headers[index],'cell-label');
+      const label = element('span',t(headers[index]),'cell-label');
       label.setAttribute('aria-hidden','true');
       cell.append(label);
       if (value instanceof Node) cell.append(value);
-      else cell.textContent = value ?? '—';
+      else cell.append(document.createTextNode(String(value ?? '—')));
     }
   }
   holder.append(grid);
@@ -387,7 +387,7 @@ async function sessionAction(action, data) {
       else if (action === 'start' || reply?.returnRecorded === true) lastLocalSave = undefined;
     }
     if (action === 'cancel') message = reply?.cancelled === true ? 'roundCancelled' : 'sessionResultUnknown';
-    else if (action === 'confirm') message = reply?.transactionId || reply?.returnRecorded === true ? 'saved' : 'sessionResultUnknown';
+    else if (action === 'confirm') message = reply?.transactionId || reply?.returnRecorded === true || reply?.countRecorded === true || reply?.loanChange ? 'saved' : 'sessionResultUnknown';
     else if (!reply?.id) message = 'sessionResultUnknown';
   } catch (error) {
     if (['SESSION_EXISTS','CANNOT_CANCEL','ITEM_REQUIRED','INVALID_RETURN_CONDITION'].includes(error.message)) message = error.message;
@@ -618,9 +618,11 @@ function backWithinApp() {
 async function navigate(next,trigger) {
   if (traversal || next === page) return;
   if (trigger && hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
-  const source = trigger?.querySelector('.campus-icon');
+  const dockTap = Boolean(trigger?.closest('#nav'));
+  const source = dockTap || dock.includes(next) ? undefined : trigger?.querySelector('.campus-icon');
   routeFlight = next !== 'home' && source ? {next,from:takeIcon(source)} : undefined;
-  if (page === 'home' && next !== 'home' && trigger?.dataset.destination) homeOrigin = trigger.dataset.destination;
+  if (dockTap || (dock.includes(next) && next !== 'home')) homeOrigin = undefined;
+  else if (page === 'home' && source && trigger?.dataset.destination) homeOrigin = trigger.dataset.destination;
   armHistory();
   const depth = next === 'home' ? 1 : subRoutes.has(next) ? Math.min(currentRoute.depth + 1,3) : 2;
   const entry = {route:next,depth};
@@ -642,8 +644,8 @@ async function navigate(next,trigger) {
 
 async function showRoute(next, cancelLocalCapture = false) {
   stopIconFlight();
-  const from = next === 'home' && page === homeOrigin ?
-    takeIcon(screen.querySelector('.toolbar-icon')) : routeFlight?.next === next ? routeFlight.from : undefined;
+  const from = next === 'home' && page === homeOrigin && !dock.includes(page) ?
+    takeIcon(screen.querySelector('.toolbar-icon')) : !dock.includes(next) && routeFlight?.next === next ? routeFlight.from : undefined;
   routeFlight = undefined;
   routeRead?.abort();
   const pending = new AbortController();
@@ -658,8 +660,8 @@ async function showRoute(next, cancelLocalCapture = false) {
   window.scrollTo(0,0);
   screen.focus({preventScroll:true});
   if (from) {
-    const target = next === 'home' ? document.querySelector('.tile [data-route-icon="'+homeOrigin+'"]') ??
-      document.querySelector('[data-route-icon="'+homeOrigin+'"]') : screen.querySelector('.toolbar-icon');
+    const target = next === 'home' ? screen.querySelector('.tile [data-route-icon="'+homeOrigin+'"]') ??
+      screen.querySelector('[data-route-icon="'+homeOrigin+'"]') : screen.querySelector('.toolbar-icon');
     flyIcon(from,target);
   }
   try {
@@ -721,7 +723,9 @@ function useCatalog(records) {
   catalog = records;
   if (Number.isSafeInteger(records?.loanRevision) && Array.isArray(records.loanedItemIds)) {
     if (!loanAvailability || records.loanRevision >= loanAvailability.revision) {
-      loanAvailability = {revision:records.loanRevision,ids:new Set(records.loanedItemIds)};
+      const counts = new Map();
+      records.loanedItemIds.forEach((id,index) => counts.set(id,(counts.get(id) ?? 0)+(records.loanQuantities?.[index] ?? 1)));
+      loanAvailability = {revision:records.loanRevision,counts};
     }
   }
 }
@@ -730,8 +734,8 @@ function applyLoanChange(data) {
   if (!loanAvailability || data.previousLoanRevision !== loanAvailability.revision ||
       !Number.isSafeInteger(data.loanRevision) || typeof data.loanItemId !== 'string' ||
       typeof data.loaned !== 'boolean') return;
-  if (data.loaned) loanAvailability.ids.add(data.loanItemId);
-  else loanAvailability.ids.delete(data.loanItemId);
+  if (data.loaned) loanAvailability.counts.set(data.loanItemId,data.loanedQuantity ?? 1);
+  else loanAvailability.counts.delete(data.loanItemId);
   loanAvailability.revision = data.loanRevision;
 }
 
@@ -1429,10 +1433,15 @@ async function showLoanDetails(item) {
   close.type = 'button';
   close.addEventListener('click',() => dialog.close());
   dialog.addEventListener('close',() => dialog.remove(),{once:true});
-  dialog.append(heading,element('p',t('equipmentLoaned')),
-    element('p',t('borrowerName')+' · '+(loan.personId ? displayName('people',loan.personId) : t('healthUnknown'))),
-    element('p',t('approver')+' · '+(loan.teacherId ? displayName('people',loan.teacherId) : t('approverUnknown'))),
-    element('p',t('borrowedAt')+' · '+(knownDate(loan.at) ? prettyDate(loan.at) : t('healthUnknown'))),close);
+  dialog.append(heading,element('p',t('equipmentLoaned')));
+  for (const entry of loan.borrowers ?? [loan]) {
+    dialog.append(panel(element('p',t('borrowerName')+' · '+(entry.personId ? displayName('people',entry.personId) : t('healthUnknown'))),
+      element('p',t('approver')+' · '+(entry.teacherId ? displayName('people',entry.teacherId) : t('approverUnknown'))),
+      element('p',t('quantity')+' · '+(entry.quantity ?? 1)),
+      element('p',t('borrowedAt')+' · '+(knownDate(entry.at) ? prettyDate(entry.at) : t('healthUnknown')))));
+  }
+  if (loan.moreBorrowers) dialog.append(element('p',t('seeEquipmentHistory')));
+  dialog.append(close);
   document.body.append(dialog);
   dialog.showModal();
 }
@@ -1440,6 +1449,14 @@ async function showLoanDetails(item) {
 const equipmentTones = {equipmentAvailable:'ready',equipmentLoaned:'problem',equipmentDamaged:'waiting',
   equipmentUnknown:'unknown', inventoryFound:'ready',inventoryMissing:'problem'};
 const equipmentPageSize = 48;
+const quantityEnabled = () => state?.capabilities?.includes('equipment-quantity');
+const academicEnabled = () => state?.capabilities?.includes('academic-definitions');
+function quantityInput(key,minimum,maximum,value = '') {
+  const inputLabel = input(key,key,value,'number');
+  const field = inputLabel.querySelector('input');
+  Object.assign(field,{min:String(minimum),max:String(maximum),step:'1'});
+  return inputLabel;
+}
 
 function equipmentTile(item,key,canOpen,loaned) {
   const card = canOpen ? button('equipmentLoaned',() => showLoanDetails(item),'equipment-tile') :
@@ -1468,7 +1485,7 @@ function equipmentBoard(kind,category,session) {
   board.append(results);
   function draw() {
     const live = reachable && !sessionRecovery;
-    const snapshot = live && loanAvailability && loanAvailability.revision === state?.loanRevision ? loanAvailability.ids : undefined;
+    const snapshot = live && loanAvailability && loanAvailability.revision === state?.loanRevision ? loanAvailability.counts : undefined;
     const inventory = kind === 'inventory';
     const expected = inventory ? session?.expected ?? [] : undefined;
     const missing = new Set(session?.missing);
@@ -1479,24 +1496,32 @@ function equipmentBoard(kind,category,session) {
     const search = equipmentQuery.trim().toLocaleLowerCase();
     const visible = [];
     for (const item of items) {
-      const loaned = snapshot?.has(item.id);
+      const loaned = snapshot?.get(item.id);
+      const quantity = item.quantity ?? 1;
+      const bad = item.damagedQuantity ?? (item.condition === 'damaged' ? quantity : 0);
       const key = inventory ? (!live || !Array.isArray(session?.missing) ? 'equipmentUnknown' :
         missing.has(item.id) ? 'inventoryMissing' : 'inventoryFound') :
         !live ? 'equipmentUnknown' : item.condition === 'damaged' ? 'equipmentDamaged' :
           loaned ? 'equipmentLoaned' : snapshot && item.condition === 'ok' ? 'equipmentAvailable' : 'equipmentUnknown';
-      totals.set(key,totals.get(key)+1);
+      if (inventory || !snapshot) totals.set(key,totals.get(key)+(inventory ? 1 : quantity));
+      else {
+        totals.set('equipmentAvailable',totals.get('equipmentAvailable')+quantity-bad-(loaned ?? 0));
+        totals.set('equipmentDamaged',totals.get('equipmentDamaged')+bad);
+        totals.set('equipmentLoaned',totals.get('equipmentLoaned')+(loaned ?? 0));
+      }
       if (inventory || !search || [item.id,item.name,item.nameEn].some(value => value?.toLocaleLowerCase().includes(search))) {
-        visible.push({item,key,loaned});
+        visible.push({item,key,loaned,quantity,bad});
       }
     }
     const summary = element('div',undefined,'actions equipment-summary');
     if (inventory) {
-      const found = live && Array.isArray(session?.missing) ? totals.get('inventoryFound') : undefined;
-      const percent = found === undefined ? undefined : items.length ? Math.round(100*found/items.length) : 0;
-      summary.append(element('strong',t('found')+' · '+(found ?? '—')+' / '+items.length+' · '+(percent === undefined ? '—' : percent+'%')));
+      const found = live && Array.isArray(session?.missing) ? session.found ?? totals.get('inventoryFound') : undefined;
+      const expectedCount = session?.expectedCount ?? items.length;
+      const percent = found === undefined ? undefined : expectedCount ? Math.round(100*found/expectedCount) : 0;
+      summary.append(element('strong',t('found')+' · '+(found ?? '—')+' / '+expectedCount+' · '+(percent === undefined ? '—' : percent+'%')));
       const progress = element('progress');
-      progress.max = items.length || 1;
-      if (found !== undefined) progress.value = found;
+      progress.max = expectedCount || 1;
+      if (found !== undefined) progress.value = Math.min(found,expectedCount);
       progress.setAttribute('aria-label',t('inventoryProgress'));
       summary.append(progress);
     } else {
@@ -1510,8 +1535,15 @@ function equipmentBoard(kind,category,session) {
     const grid = element('div',undefined,'equipment-grid');
     const offset = Math.min(equipmentPage[kind],Math.max(0,Math.floor((visible.length-1)/equipmentPageSize)*equipmentPageSize));
     equipmentPage[kind] = offset;
-    for (const {item,key,loaned} of visible.slice(offset,offset+equipmentPageSize)) {
-      grid.append(equipmentTile(item,key,Boolean(loaned),loaned));
+    for (const {item,key,loaned,quantity,bad} of visible.slice(offset,offset+equipmentPageSize)) {
+      const tile = equipmentTile(item,key,Boolean(loaned),loaned);
+      if (quantity > 1) {
+        const detail = inventory ? t('quantity')+' · '+quantity :
+          [t('quantity')+' '+quantity,t('equipmentAvailable')+' '+(snapshot ? quantity-bad-(loaned ?? 0) : '—'),
+            t('equipmentLoaned')+' '+(snapshot ? loaned ?? 0 : '—'),t('equipmentDamaged')+' '+bad].join(' · ');
+        tile.append(element('span',detail));
+      }
+      grid.append(tile);
     }
     const paging = element('div',undefined,'actions equipment-paging');
     const pagingButton = (label,next) => {
@@ -1552,6 +1584,10 @@ function workflows(kind) {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
       if (value.categoryId) chooseCategory(value.categoryId);
+      if (kind !== 'attendance' && quantityEnabled()) {
+        value.quantityMode = true;
+        if (kind === 'inventory') value.countInventory = true;
+      }
       if (value.action === 'return' && state.capabilities?.includes('return-condition')) value.requireReturnCondition = true;
       return sessionAction('start',value);
     });
@@ -1591,7 +1627,19 @@ function workflows(kind) {
     cancel.dataset.sessionWrite = '';
     actions.append(cancel);
   }
-  if (session.requireReturnCondition && session.pendingItemId && loanAuthority) {
+  if (quantityEnabled() && session.pendingItemId && Number.isInteger(session.pendingQuantity) &&
+      (kind === 'inventory' || loanAuthority)) {
+    const fields = [quantityInput('quantity',kind === 'inventory' ? 0 : 1,session.pendingQuantity)];
+    if (kind === 'loans' && session.action === 'return') {
+      fields.push(select('condition','returnCondition',[['',t('selectReturnCondition')],['ok',t('returnNormal')],['damaged',t('returnDamaged')]]));
+    }
+    const confirm = form(fields,'confirmQuantity',data => sessionAction('confirm',{
+      id:session.id,itemId:session.pendingItemId,quantity:Number(data.get('quantity')),
+      confirmation:session.pendingConfirmation,...(data.has('condition') ? {condition:data.get('condition')} : {}),
+    }));
+    confirm.querySelector('button[type="submit"]').dataset.sessionWrite = '';
+    parts.push(confirm);
+  } else if (session.requireReturnCondition && session.pendingItemId && loanAuthority) {
     const condition = select('condition','returnCondition',[['',t('selectReturnCondition')],
       ['ok',t('returnNormal')],['damaged',t('returnDamaged')]]);
     const confirm = form([condition],'confirmReturn',data =>
@@ -1755,19 +1803,24 @@ function uidFillResult(current,phase) {
 }
 
 function nextEquipmentId(category) {
-  const ids = (catalog?.items ?? []).filter(item => item.categoryId === category).map(item => item.id);
-  if (ids.length < 2) return '';
+  if (!category) return '';
+  const items = catalog?.items ?? [];
+  const ids = items.filter(item => item.categoryId === category).map(item => item.id);
   const parts = ids.map(id => /^(.*?)([0-9]{1,10})$/.exec(id));
   const first = parts[0];
-  if (!first || parts.some(part => !part || part[1] !== first[1] || part[2].length !== first[2].length)) return '';
-  const used = new Set(catalog.items.map(item => item.id));
-  let number = Math.max(...parts.map(part => Number(part[2])));
-  const ceiling = 10 ** first[2].length;
-  while (++number < ceiling) {
-    const candidate = first[1]+String(number).padStart(first[2].length,'0');
-    if (!used.has(candidate)) return candidate;
-  }
-  return '';
+  const consistent = first && parts.every(part => part && part[1] === first[1] && part[2].length === first[2].length);
+  const used = new Set(items.map(item => item.id));
+  const next = (prefix,digits,serial) => {
+    const ceiling = 10 ** digits;
+    while (++serial < ceiling) {
+      const candidate = prefix+String(serial).padStart(digits,'0');
+      if (!used.has(candidate)) return candidate;
+    }
+    return '';
+  };
+  const preserve = consistent ? next(first[1],first[2].length,
+    parts.reduce((maximum,part) => Math.max(maximum,Number(part[2])),0)) : '';
+  return preserve || next(category.toUpperCase().slice(0,43)+'-',4,0);
 }
 
 function registryEvidence(pending) {
@@ -1975,6 +2028,7 @@ function cardReplacement(row) {
 const guidedSections = {
   teachers:['people','teacher'], students:['people','student'], groups:['groups'],
   courses:['subjects','course'], activities:['subjects','activity'],
+  departments:['departments'], courseDefinitions:['courseDefinitions'],
   items:['items'], categories:['categories'], cards:['cards'], registryImport:[],
 };
 const groupFiltersKeys = ['educationLevel','classYear','department','section'];
@@ -1997,7 +2051,10 @@ function groupFilters(onChange) {
 
 function namedGroupValue(key,value = '',optional = false) {
   const customValue = '\x01';
-  const values = [...new Set([...liveGroups().map(group => group[key]),value].filter(Boolean))].sort();
+  const presets = key === 'department' ? [...kicecReference.departments,
+    ...options('departments').map(([,name]) => name)] : key === 'educationLevel' ?
+    kicecReference.levels.map(([level]) => level) : [];
+  const values = [...new Set([...presets,...liveGroups().map(group => group[key]),value].filter(Boolean))].sort();
   const selector = select(key,key,[['',t('chooseValue')],...values.map(item => [item,item]),
     [customValue,t('enterNewValue')]],value);
   const chosen = selector.querySelector('select');
@@ -2063,6 +2120,48 @@ function groupEditor(row) {
       ['kicecDepartments',kicecReference.sources.departments]])],
     values:() => ({classYear:Number(yearInput.value),
       ...Object.fromEntries(Object.entries(controls).map(([key,value]) => [key,value.read()]))})};
+}
+
+function studentGroupFields(groupId) {
+  let rows = liveGroups();
+  const selected = rows.find(row => row.id === groupId);
+  const levels = [...new Set([...kicecReference.levels.map(([key]) => key),...rows.map(row => row.educationLevel)])];
+  const keys = ['educationLevel','classYear','department'];
+  const fields = keys.map(key => select(key,key,[]));
+  const controls = fields.map(field => field.querySelector('select'));
+  const groupField = select('groupId','studentGroup',[]);
+  const group = groupField.querySelector('select');
+  group.required = false;
+  const set = (control,choices,value,blank) => {
+    control.replaceChildren(new Option(t(blank),''),
+      ...choices.map(([key,label]) => new Option(label,key)));
+    control.value = choices.some(([key]) => String(key) === String(value)) ? value : '';
+  };
+  const values = row => keys.map(key => String(row?.[key] ?? ''));
+  const current = () => controls.map(control => control.value);
+  const refreshFields = (values,id) => {
+    let matches = rows;
+    const year = [];
+    for (const [level,number] of kicecReference.levels) if (!values[0] || values[0] === level) year.push(String(number));
+    const departments = [...kicecReference.departments,...options('departments').map(([,name]) => name)];
+    const presets = [levels,year,departments];
+    for (const [index,control] of controls.entries()) {
+      control.required = false;
+      const choices = [...new Set([...presets[index],...matches.map(row => String(row[keys[index]]))])];
+      set(control,choices.map(value => [value,value]),values[index],'allHistory');
+      if (control.value) matches = matches.filter(row => String(row[keys[index]]) === control.value);
+    }
+    set(group,matches.map(row => [row.id,row.name]),id,'unclassifiedStudent');
+  };
+  controls.forEach((control,index) => control.addEventListener('change',() => {
+    const values = current().map((value,i) => i > index ? '' : value);
+    refreshFields(values,'');
+  }));
+  refreshFields(values(selected),groupId);
+  return {fields:[...fields,groupField],selectGroup(id) {
+    rows = liveGroups();
+    refreshFields(values(rows.find(row => row.id === id)),id);
+  }};
 }
 
 function rosterEditor(row) {
@@ -2156,31 +2255,60 @@ function courseReference(name,code) {
     ['kicecHandbook2568',kicecReference.sources.handbook2568]]);
 }
 
+function courseChoices(name,code,row) {
+  const definitions = new Map(kicecReference.courses.map(([id,title,year]) => [id,{title,year}]));
+  for (const [id,title] of options('courseDefinitions')) definitions.set(id,{title});
+  if (row?.courseCode && !definitions.has(row.courseCode)) definitions.set(row.courseCode,{title:row.name});
+  const opts = [['',t('chooseValue')],[String.fromCharCode(1),t('enterNewValue')]];
+  const codeChoice = select('courseCodeChoice','courseCode',[...opts,...[...definitions].map(([id,{year}]) =>
+    [id,id+(year ? ' ('+year+')' : '')])]);
+  const nameChoice = select('courseNameChoice','name',[...opts,...[...definitions].map(([id,{title,year}]) =>
+    [id,title+' · '+id+(year ? ' ('+year+')' : '')])]);
+  const controls = [codeChoice,nameChoice].map(widget => widget.querySelector('select'));
+  const [nameField,codeField] = [name,code].map(widget => widget.querySelector('input'));
+  const fill = value => {
+    for (const control of controls) control.value = value;
+    const pair = definitions.get(value);
+    name.hidden = code.hidden = Boolean(pair) || !value;
+    nameField.required = Boolean(value);
+    if (pair) { nameField.value = pair.title; codeField.value = value; }
+  };
+  for (const control of controls) control.addEventListener('change',() => {
+    const value = control.value;
+    if (!definitions.has(value)) { nameField.value = ''; codeField.value = ''; }
+    fill(value);
+  });
+  fill(row ? (row.courseCode || String.fromCharCode(1)) : '');
+  return [codeChoice,nameChoice,referencePanel([],[['kicecHandbook2567',kicecReference.sources.handbook2567],
+    ['kicecHandbook2568',kicecReference.sources.handbook2568]])];
+}
+
 function guidedGuard(row,revision) {
   return {...(row ? {editOnly:true} : {createOnly:true}),expectedRegistryRevision:revision};
 }
 
 function guidedEditor(tableName,kind,row) {
-  const revision = catalog?.registryRevision;
+  let revision = catalog?.registryRevision;
   const id = tableName === 'cards' ?
     (row ? input('id','uid',row.id) : scanUidField('id','uid','','fill-unassigned')) :
     input('id','id',row?.id ?? (tableName === 'groups' ? 'group-'+crypto.randomUUID() : ''));
-  id.hidden = tableName === 'groups';
+  const automatic = tableName === 'items' && quantityEnabled() && !row;
+  id.hidden = tableName === 'groups' || tableName === 'departments' || automatic;
+  if (tableName === 'departments' && !row) id.querySelector('input').value = 'department-'+crypto.randomUUID();
+  if (automatic) id.querySelector('input').required = false;
   id.querySelector('input').readOnly = Boolean(row);
   if (tableName !== 'cards') id.querySelector('input').pattern = '[A-Za-z0-9_\\-]{1,48}';
   const name = input('name','name',row?.name ?? '');
   const fields = [id];
   if (tableName !== 'cards' && tableName !== 'groups') fields.push(name);
-  let group, roster;
+  let group, roster, studentGroup;
   if (tableName === 'groups') {
     group = groupEditor(row);
     fields.push(...group.fields);
   }
   if (tableName === 'people' && kind === 'student') {
-    const classified = select('groupId','studentGroup',[['',t('unclassifiedStudent')],
-      ...liveGroups().map(record => [record.id,record.name])],row?.groupId ?? '');
-    classified.querySelector('select').required = false;
-    fields.push(classified);
+    studentGroup = studentGroupFields(row?.groupId);
+    fields.push(...studentGroup.fields);
   }
   if (tableName === 'cards') {
     const person = select('personId','personId',options('people').map(([id,name]) => [id,name+' · '+id]),row?.personId);
@@ -2190,20 +2318,34 @@ function guidedEditor(tableName,kind,row) {
   if (tableName === 'categories') fields.push(input('nameEn','nameEn',row?.nameEn ?? '','text',true));
   if (tableName === 'items') fields.push(scanUidField('uid','uid',row?.uid ?? '','fill-unassigned',row?.id),
     select('categoryId','category',options('categories'),row?.categoryId ?? lastCategory),
-    select('condition','condition',choices(['ok','damaged']),row?.condition ?? 'ok'));
+    ...(quantityEnabled() ? [
+      quantityInput('quantity',1,999,row?.quantity ?? 1),
+      quantityInput('damagedQuantity',0,999,row?.damagedQuantity ?? (row?.condition === 'damaged' ? row.quantity ?? 1 : 0)),
+    ] : [select('condition','condition',choices(['ok','damaged']),row?.condition ?? 'ok')]));
   if (tableName === 'subjects') {
     const code = input('courseCode','courseCode',row?.courseCode ?? '','text',true);
     roster = rosterEditor(row);
     fields.push(code,input('year','year',row?.year ?? '','number'),
       select('term','term',['1','2','3'].map(value => [value,value]),String(row?.term ?? '1')),
       roster.wrapper);
-    if (kind === 'course') fields.push(courseReference(name.querySelector('input'),code.querySelector('input')));
+    if (kind === 'course') fields.push(...(academicEnabled() ? courseChoices(name,code,row) :
+      [courseReference(name.querySelector('input'),code.querySelector('input'))]));
   }
   const editor = form(fields,'registrySave',async data => {
     let input = Object.fromEntries(data);
     for (const key of Object.keys(input)) if (typeof input[key] === 'string') input[key] = input[key].trim();
     if (tableName === 'groups') input = {id:input.id,...group.values()};
-    if (tableName === 'people') input.role = kind;
+    if (tableName === 'people') {
+      const {id,name,groupId} = input;
+      input = {id,name,role:kind,...(groupId === undefined ? {} : {groupId})};
+    }
+    if (tableName === 'items' && quantityEnabled()) {
+      if (automatic) input.id = nextEquipmentId(input.categoryId);
+      if (!input.id) throw new Error('noIdSuggestion');
+      input.quantity = Number(input.quantity);
+      input.damagedQuantity = Number(input.damagedQuantity);
+      input.condition = input.quantity === input.damagedQuantity ? 'damaged' : 'ok';
+    }
     if (tableName === 'cards' && row) input.personId = row.personId;
     let expected;
     if (tableName === 'subjects') {
@@ -2222,7 +2364,7 @@ function guidedEditor(tableName,kind,row) {
     render();
     status(tableName === 'people' && !row ? 'personSaved' : 'saved');
   });
-  if (tableName === 'items' && !row) {
+  if (tableName === 'items' && !row && !automatic) {
     const category = editor.querySelector('[name="categoryId"]');
     editor.append(button('useSuggested',() => {
       const suggestion = nextEquipmentId(category.value);
@@ -2231,6 +2373,14 @@ function guidedEditor(tableName,kind,row) {
       editedForms.add(editor);
     },'secondary'));
   }
+  if (automatic) {
+    const category = editor.querySelector('[name="categoryId"]');
+    const code = element('output');
+    const refreshCode = () => { code.textContent = t('id')+' · '+(nextEquipmentId(category.value) || '—'); };
+    category.addEventListener('change',refreshCode);
+    refreshCode();
+    editor.prepend(code);
+  }
   editor.append(button('cancelEdit',async () => {
     await cancelCapture();
     selectedRow = guidedMode = undefined;
@@ -2238,6 +2388,20 @@ function guidedEditor(tableName,kind,row) {
   },'secondary'));
   const body = panel(element('h3',t(row ? 'editExistingRecord' : 'addNewRecord')),editor);
   body.classList.add('registry-guided');
+  if (studentGroup && state.role === 'admin') {
+    const details = element('details',undefined,'setup-help');
+    const extra = groupEditor(undefined);
+    details.append(element('summary',t('addStudentGroup')),form(extra.fields,'registrySave',async () => {
+      const id = 'group-'+crypto.randomUUID();
+      const values = extra.values();
+      if (!await registryWrite('registry/groups',{id,...values,operation:'save',...guidedGuard(undefined,catalog.registryRevision)})) return false;
+      revision = catalog.registryRevision;
+      studentGroup.selectGroup(id);
+      details.open = false;
+      status('saved');
+    }));
+    body.append(details);
+  }
   if (row && state.role === 'admin') {
     const actions = element('div',undefined,'actions registry-remove');
     for (const action of tableName === 'cards' ? ['suspend','revoke','delete'] : ['suspend','delete']) {
@@ -2260,7 +2424,7 @@ function registry() {
     return panel(element('p',t('READER_INCOMPATIBLE')),button('settings',() => navigate('connection'),'secondary'));
   }
   if (reader === 'legacy') return registryLegacy();
-  const sections = state.role === 'admin' ? Object.keys(guidedSections) : ['courses','activities'];
+  const sections = state.role === 'admin' ? Object.keys(guidedSections).filter(key => academicEnabled() || !['departments','courseDefinitions'].includes(key)) : ['courses','activities'];
   if (!sections.includes(guidedSection)) guidedSection = 'courses';
   const [tableName,kind] = guidedSections[guidedSection];
   const tabs = element('div',undefined,'actions registry-tabs');
@@ -2422,10 +2586,10 @@ async function historyDetail(row) {
     if (client !== api) return;
     const detail = reply.history.find(entry => entry.id === row.id) ?? row;
     const returning = row.kind === 'loans' && row.action === 'return';
-    const headings = ['name','items','checkIn',...(returning ? ['returnCondition'] : [])];
+    const headings = ['name','items',...(row.kind === 'attendance' ? [] : ['quantity']),'checkIn',...(returning ? ['returnCondition'] : [])];
     const records = (detail.records ?? []).map(scan => [
       scan.personId ? displayName('people',scan.personId) : '—',
-      scan.itemId ? displayName('items',scan.itemId) : '—',prettyDate(scan.at),
+      scan.itemId ? displayName('items',scan.itemId) : '—',...(row.kind === 'attendance' ? [] : [scan.quantity ?? 1]),prettyDate(scan.at),
       ...(returning ? [t(scan.returnCondition === 'ok' ? 'returnNormal' :
         scan.returnCondition === 'damaged' ? 'returnDamaged' : 'healthUnknown')] : []),
     ]);
@@ -2459,18 +2623,53 @@ function historyView() {
   const rows = (history?.history ?? []).filter(row => row.kind === historyType);
   return panel(lookup,table(['action','teacher','count','closedAt','historyDetails'],rows.slice().reverse().map(row => [
       row.action ? t(row.action) : '—',displayName('people',row.teacherId),
-      row.recordCount ?? row.records.length,prettyDate(row.closedAt),
+      row.found ?? row.unitCount ?? row.recordCount ?? row.records.length,prettyDate(row.closedAt),
       button('historyDetails',() => historyDetail(row),'secondary'),
     ])),...(history?.nextOffset != null ? [button('nextHistory',async () => {
       historyOffset = history.nextOffset; await updateView();
     },'secondary')] : []),
-    ...(historyType === 'loans' ? [element('h2',t('outstanding')),table(['items','borrower','checkIn'],
-      (history?.loans ?? []).map(row => [displayName('items',row.itemId),displayName('people',row.personId),prettyDate(row.at)]))] : []));
+    ...(historyType === 'loans' ? [element('h2',t('outstanding')),table(['items','borrower','quantity','checkIn'],
+      (history?.loans ?? []).map(row => [displayName('items',row.itemId),displayName('people',row.personId),row.quantity ?? 1,prettyDate(row.at)]))] : []));
 }
 const wholeMinutes = seconds => Math.floor(Math.max(0,seconds)/60);
 function activityDuration(seconds) {
   const minutes = wholeMinutes(seconds);
   return Math.floor(minutes/60)+' '+t('hourUnit')+' '+minutes%60+' '+t('minuteUnit');
+}
+function equipmentReport() {
+  const wrapper = element('details',undefined,'setup-help');
+  wrapper.append(element('summary',t('equipmentReport')));
+  const consistent = () => reachable && loanAvailability && loanAvailability.revision === state?.loanRevision;
+  const keys = ['id','items','quantity','equipmentLoaned','equipmentDamaged','equipmentAvailable'];
+  const rows = () => (catalog?.items ?? []).filter(item => item.active !== false && !item.deleted).map(item => {
+    const total = item.quantity ?? 1;
+    const bad = item.damagedQuantity ?? (item.condition === 'damaged' ? total : 0);
+    const loaned = consistent() ? loanAvailability.counts.get(item.id) ?? 0 : '—';
+    return [item.id,rowName(item),total,loaned,bad,typeof loaned === 'number' ? total-bad-loaned : '—'];
+  });
+  const pageSize = 48;
+  let offset = 0;
+  const body = element('div');
+  const draw = () => {
+    const data = rows();
+    body.replaceChildren(table(keys,data.slice(offset,offset+pageSize)));
+    if (offset) body.append(button('previousItems',() => { offset -= pageSize; draw(); },'secondary'));
+    if (offset+pageSize < data.length) body.append(button('nextItems',() => { offset += pageSize; draw(); },'secondary'));
+  };
+  wrapper.append(body,button('exportEquipmentXlsx',async () => {
+    const client = api;
+    const epoch = client.dataEpoch;
+    const records = await client.request('catalog');
+    if (client !== api) return;
+    if (epoch && records.registryEpoch !== epoch) throw new Error('DATA_EPOCH_CHANGED');
+    useCatalog(records);
+    await refresh();
+    if (client !== api || client.dataEpoch !== epoch || !consistent()) throw new Error('LOAN_CHANGED');
+    draw();
+    download(workbook([keys.map(t),...rows()]),'campus-rfid-equipment.xlsx',xlsxType);
+  },'secondary'));
+  draw();
+  return wrapper;
 }
 function reportView() {
   const all = (name,caption,rows) => {
@@ -2561,7 +2760,7 @@ function reportView() {
     progress.value = knownInCount;
     rateLabel.append(progress);
   }
-  return panel(filters,attendanceCounts(scoped ? inCount : report?.checkInCount,
+  return panel(...(quantityEnabled() ? [equipmentReport()] : []),filters,attendanceCounts(scoped ? inCount : report?.checkInCount,
     scoped ? pairedCount+unmatched.length : report?.checkOutCount),rateLabel,
     ...(withoutRoster.length ? [element('p',t('reportRosterUnknown'))] : []),...(report ? [exports] : []),paging,
     table(['subject','occurrence','name','role','checkIn','checkOut','minutes'],slice(rows).map(row => row.slice(0,-1))),
@@ -2773,16 +2972,17 @@ function render() {
   const update = document.querySelector('#shell-update');
   update.textContent = t('shellUpdate');
   const nav = document.querySelector('#nav');
-  if (!nav.childElementCount) nav.append(...dock.map(key =>
+  if (!nav.querySelector('.dock-link')) nav.append(...dock.map(key =>
     decoratedButton(key,key === 'connection' ? 'settings' : key,trigger => navigate(key,trigger),'dock-link','nav-icon')));
   const selected = dock.includes(page) ? page : subRoutes.has(page) ? 'connection' : 'home';
   nav.dataset.selected = selected;
-  for (const link of nav.children) {
+  for (const link of nav.querySelectorAll('.dock-link')) {
     const key = link.dataset.destination;
     link.lastElementChild.textContent = t(key === 'connection' ? 'settings' : key);
     if (key === selected) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
   }
+  updateDock(nav,selected);
   const view = {home,connection,setup:firstSetup,registry,history:historyView,reports:reportView,backup};
   let body;
   if (!api && !['home','connection','setup'].includes(page)) body = panel(element('p',t('connectFirst')),button('setupStart',() => navigate('setup')));
