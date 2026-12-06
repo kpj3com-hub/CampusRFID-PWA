@@ -1,6 +1,8 @@
 // Public KICEC reference transcribed from the indexed sources in the Control Center record.
 // These are suggestions only. They do not describe a current timetable or live enrollment.
 export const kicecReference = {
+  campus:'วิทยาลัยการอาชีพกาญจนบุรี วังขนาย',
+  admissionsYear:2569,
   sources: {
     departments:'https://www.kicec.ac.th/web2563/index.php?start=17',
     admissions:'https://www.kicec.ac.th/web2563/index.php/14-sample-data-articles/526-2569-4',

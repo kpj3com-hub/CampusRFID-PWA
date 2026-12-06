@@ -1,16 +1,16 @@
 const scope = new URL(self.registration.scope);
-const generation = 'campus-shell-v26';
+const generation = 'campus-shell-v27';
 const cacheName = scope.pathname === '/' ? generation : generation+':'+scope.pathname;
 const shell = ['./','./index.html','./styles.css','./app.js','./setup.js','./transport.js','./i18n.js','./files.js','./fflate.js','./jsQR.js','./profile.js','./qr-camera.js','./report-data.js','./report-engine.js','./report-worker.js',
   './academic-reference.js','./compatibility.js','./menu-ui.js','./manifest.webmanifest','./favicon.png','./apple-touch-icon.png','./icon-192.png','./icon-512.png','./icon-maskable-512.png',
   './ui-attendance.png','./ui-loans.png','./ui-inventory.png','./ui-registry.png','./ui-home.png','./ui-history.png','./ui-reports.png','./ui-settings.png','./ui-rfid.png','./ui-confirm.png','./ui-esp32.png','./ui-wifi.png','./ui-qr.png','./ui-backup.png','./ui-xlsx.png','./ui-pdf.png',
   './ui-teacher.png','./ui-equipment.png','./ui-check-in.png','./ui-check-out.png'];
-const versioned = new Set(['./app.js','./styles.css','./transport.js','./i18n.js','./compatibility.js','./menu-ui.js']);
+const versioned = new Set(['./app.js','./styles.css','./transport.js','./i18n.js','./compatibility.js','./menu-ui.js','./files.js','./report-data.js','./academic-reference.js']);
 const allowed = new Map();
 for (const file of shell) {
   const url = new URL(file,scope);
   const key = url.href;
-  if (versioned.has(file)) url.search = '?v26';
+  if (versioned.has(file)) url.search = '?v27';
   allowed.set(key,url.href);
   allowed.set(url.href,url.href);
 }

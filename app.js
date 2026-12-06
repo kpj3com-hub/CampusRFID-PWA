@@ -1,13 +1,13 @@
-import {HttpTransport} from './transport.js?v26';
-import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v26';
-import {menuIcon,takeIcon,flyIcon,stopIconFlight,updateDock} from './menu-ui.js?v26';
-import {forgetReportSnapshot,loadClientReport} from './report-data.js';
+import {HttpTransport} from './transport.js?v27';
+import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v27';
+import {menuIcon,takeIcon,flyIcon,stopIconFlight,updateDock} from './menu-ui.js?v27';
+import {forgetReportSnapshot,loadClientReport} from './report-data.js?v27';
 import {parseProfile,verifyProfile,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
-import {copy} from './i18n.js?v26';
-import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js';
-import {kicecReference} from './academic-reference.js';
+import {copy} from './i18n.js?v27';
+import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js?v27';
+import {kicecReference} from './academic-reference.js?v27';
 
 const pages = ['home','history','reports','connection'];
 const modules = ['attendance','loans','inventory','registry'];
@@ -367,7 +367,7 @@ async function reconcileSession(pending) {
     redrawEquipment?.();
     return;
   }
-  const keepDraft = !before && !state.session && hasSessionDraft();
+  const keepDraft = !pending.confirmedStart && !before && !state.session && hasSessionDraft();
   reachable = true;
   completeSessionRecovery(client);
   if (!keepDraft) render();
@@ -378,24 +378,27 @@ async function reconcileSession(pending) {
 async function sessionAction(action, data) {
   if (sessionRecovery) return false;
   const client = api;
-  let message;
+  let message, confirmedStart;
   try {
-    const reply = await client.request('session/'+action,data);
+    const reply = await client.request('session/'+action,{
+      ...data,...(linkedAttendance() ? {workflowVersion:27} : {}),
+    });
     if (client === api && reply?.loanChange) applyLoanChange(reply.loanChange);
     if (client === api) {
       if (reply?.transactionId) lastLocalSave = reply.transactionId;
       else if (action === 'start' || reply?.returnRecorded === true) lastLocalSave = undefined;
     }
     if (action === 'cancel') message = reply?.cancelled === true ? 'roundCancelled' : 'sessionResultUnknown';
-    else if (action === 'confirm') message = reply?.transactionId || reply?.returnRecorded === true || reply?.countRecorded === true || reply?.loanChange ? 'saved' : 'sessionResultUnknown';
+    else if (action === 'confirm') message = reply?.transactionId || reply?.returnRecorded === true || reply?.countRecorded === true || reply?.issueRecorded === true || reply?.loanChange ? 'saved' : 'sessionResultUnknown';
     else if (!reply?.id) message = 'sessionResultUnknown';
+    else confirmedStart = reply.id;
   } catch (error) {
     if (['SESSION_EXISTS','CANNOT_CANCEL','ITEM_REQUIRED','INVALID_RETURN_CONDITION'].includes(error.message)) message = error.message;
     else if (['CONNECTION_FAILED','NO_ACTIVE_SESSION'].includes(error.message)) message = 'sessionResultUnknown';
     else throw error;
   }
   if (client !== api) return false;
-  sessionRecovery = {client,message,id:data.id};
+  sessionRecovery = {client,message,id:data.id,confirmedStart};
   await reconcileSession(sessionRecovery);
   return action !== 'start' || Boolean(state?.session && !sessionRecovery);
 }
@@ -675,7 +678,7 @@ async function showRoute(next, cancelLocalCapture = false) {
   } catch (err) {
     if (!pending.signal.aborted) status(err.message,true);
   } finally {
-    if (routeRead === pending) routeRead = undefined;
+    if (routeRead === pending) { routeRead = undefined; wakeEventPoll?.(); }
   }
 }
 async function showPageData(signal) {
@@ -771,22 +774,28 @@ async function loadHomeCatalog(client,signal) {
 
 async function watch(client, connectionSignal) {
   let cursor = 0;
-  let initialized = false, misses = 0, catalogDirty = false;
+  let initialized = false, misses = 0, catalogDirty = false, lastSync = 0;
   while (!connectionSignal.aborted && client === api) {
-    const interval = reachable ? state?.session ? 300 : page === 'backup' ? 2000 : 3000
-      : Math.min(12000,1000 * 2 ** Math.min(misses,4));
+    const working = Boolean(state?.session);
+    const interval = misses ? Math.min(12000,750 * 2 ** Math.min(misses,4)) :
+      working ? 300 : page === 'backup' || state?.sync?.sending ? 2000 : 8000;
     await waitForEventPoll(interval + Math.floor(Math.random()*(reachable && state?.session ? 25 : 300)));
     if (connectionSignal.aborted || client !== api) return;
     if (pollingPaused()) continue;
     await runBackground(async signal => {
       const stale = () => signal.aborted || connectionSignal.aborted || client !== api || pollingPaused();
-      reconnectProbe = !reachable;
+      reconnectProbe = !reachable || misses > 0;
       if (reconnectProbe) updateWorkConnection();
       try {
         const query = new URLSearchParams({after:cursor,snapshot:1,immediate:1,compact:1});
         if (client.dataEpoch) query.set('epoch',client.dataEpoch);
-        if (lastLocalSave) query.set('backupId',lastLocalSave);
-        if (page === 'home' || page === 'backup') query.set('backup','1');
+        const compactFeed = initialized && reachable && state.capabilities?.includes('compact-events') && client.dataEpoch;
+        if (compactFeed) query.set('pulse','1');
+        if (Date.now()-lastSync >= (working ? 4000 : 1800)) {
+          if (lastLocalSave) query.set('backupId',lastLocalSave);
+          if (page === 'home' || page === 'backup') query.set('backup','1');
+          if (query.has('backup') || query.has('backupId')) lastSync = Date.now();
+        }
         const feed = await client.request('events?'+query,undefined,signal);
         if (stale()) return;
         if (feed.reset && feed.registryEpoch && feed.registryEpoch !== client.dataEpoch) {
@@ -839,7 +848,17 @@ async function watch(client, connectionSignal) {
         catalogDirty ||= changed;
         const readCatalog = catalogDirty && Boolean(catalog) && !preserveEditing();
         const wasActive = state?.session;
-        if (feed.snapshot) {
+        if (feed.pulse && !feed.reset && !recovering && feed.registryEpoch === client.dataEpoch) {
+          if (feed.pulse.role !== state.role || !Object.hasOwn(feed.pulse,'session')) throw new Error('PROFILE_MISMATCH');
+          const {session,loanRevision,outstandingLoans} = feed.pulse;
+          state = {...state,session,loanRevision,outstandingLoans};
+          if (readCatalog) {
+            const records = await client.request('catalog',undefined,signal);
+            if (stale()) return;
+            useCatalog(records);
+            catalogDirty = false;
+          }
+        } else if (feed.snapshot) {
           if (feed.snapshot.role !== state.role) throw new Error('PROFILE_MISMATCH');
           acceptStatus(client,feed.snapshot);
           if (readCatalog) {
@@ -870,7 +889,9 @@ async function watch(client, connectionSignal) {
         rememberWorkflowScan(feed.events,state.session ?? wasActive ?? latestWorkflowScan);
         if (initialized && feed.events.some(event => event.type === 'scan.accepted')) rfidObserved = true;
         const rejection = feed.events.at(-1);
-        if (initialized && wasActive && rejection?.type === 'scan.rejected') status(rejection.data.code,true);
+        if (initialized && wasActive && rejection?.type === 'scan.rejected' && !['attendance','loans','inventory'].includes(page)) {
+          status(rejection.data.code,true);
+        }
         if (!reconciled && initialized && wasActive && !state.session && feed.events.some(event =>
           event.type === 'session.closed' && (!event.data?.id || event.data.id === wasActive.id))) status('saved');
         if (['reports','history'].includes(page) && !feed.reset &&
@@ -887,17 +908,19 @@ async function watch(client, connectionSignal) {
           cursor = feed.cursor;
           initialized = true;
         }
-      } catch {
+      } catch (error) {
         if (stale()) return;
-        reconnectProbe = false;
         ++misses;
-        if (reachable) {
+        const transient = error.message === 'CONNECTION_FAILED' && navigator.onLine && misses === 1;
+        reconnectProbe = transient;
+        if (transient) updateWorkConnection();
+        else if (reachable) {
           reachable = false;
           if (page === 'home') render();
           else { updateWorkConnection(); redrawEquipment?.(); }
         } else updateWorkConnection();
       } finally {
-        if (client === api && reconnectProbe) { reconnectProbe = false; updateWorkConnection(); }
+        if (client === api && reconnectProbe && misses !== 1) { reconnectProbe = false; updateWorkConnection(); }
       }
     });
   }
@@ -1404,18 +1427,30 @@ function attendanceCounts(inCount,outCount) {
   return counts;
 }
 
+let popupScan, popupDeadline = 0;
 function scanFeedback(scan) {
   if (!scan) return document.createDocumentFragment();
+  if (scan !== popupScan) {
+    popupScan = scan;
+    popupDeadline = scan.error ? Number.POSITIVE_INFINITY : performance.now()+1050;
+  }
+  const remaining = popupDeadline-performance.now();
+  if (remaining <= 0) return document.createDocumentFragment();
   const tone = scan.error ? 'problem' : scan.pending ? 'waiting' : 'ready';
-  const result = element('div',undefined,'scan-feedback '+tone);
+  const result = element('div',undefined,'scan-feedback scan-popup '+tone);
   result.setAttribute('role','status');
-  result.append(uiIcon('rfid'),element('strong',t(scan.error ? 'scanFailed' : scan.pending ?
+  result.append(element('strong',t(scan.error ? 'scanFailed' : scan.pending ?
     'scanPending' : scan.saved ? 'scanSaved' : 'scanOk')));
-  if (scan.error) result.append(element('span',errorText(scan.error),'scan-name'));
-  else {
+  if (scan.error) {
+    const dismiss = element('button',t('closeDetails'),'secondary');
+    dismiss.type = 'button';
+    dismiss.addEventListener('click',() => { popupDeadline = 0; result.remove(); });
+    result.append(element('span',errorText(scan.error),'scan-name'),dismiss);
+  } else {
     const names = [scan.personId && displayName('people',scan.personId),
       scan.itemId && displayName('items',scan.itemId)].filter(Boolean);
     if (names.length) result.append(element('span',names.join(' / '),'scan-name'));
+    setTimeout(() => result.remove(),remaining);
   }
   return result;
 }
@@ -1449,6 +1484,8 @@ async function showLoanDetails(item) {
 const equipmentTones = {equipmentAvailable:'ready',equipmentLoaned:'problem',equipmentDamaged:'waiting',
   equipmentUnknown:'unknown', inventoryFound:'ready',inventoryMissing:'problem'};
 const equipmentPageSize = 48;
+const linkedAttendance = () => state?.capabilities?.includes('linked-attendance');
+const stockIssueEnabled = () => state?.capabilities?.includes('stock-issue');
 const quantityEnabled = () => state?.capabilities?.includes('equipment-quantity');
 const academicEnabled = () => state?.capabilities?.includes('academic-definitions');
 function quantityInput(key,minimum,maximum,value = '') {
@@ -1497,7 +1534,7 @@ function equipmentBoard(kind,category,session) {
     const visible = [];
     for (const item of items) {
       const loaned = snapshot?.get(item.id);
-      const quantity = item.quantity ?? 1;
+      const quantity = (item.quantity ?? 1)-(item.issuedQuantity ?? 0);
       const bad = item.damagedQuantity ?? (item.condition === 'damaged' ? quantity : 0);
       const key = inventory ? (!live || !Array.isArray(session?.missing) ? 'equipmentUnknown' :
         missing.has(item.id) ? 'inventoryMissing' : 'inventoryFound') :
@@ -1561,6 +1598,61 @@ function equipmentBoard(kind,category,session) {
   return board;
 }
 
+function checkoutSelector() {
+  const choices = select('linkedInId','openCheckIns',[['',t('chooseValue')]]);
+  const field = choices.querySelector('select');
+  const bounded = state.capabilities.includes('checkout-cursor');
+  let next = bounded ? '' : 0;
+  let walk;
+  const clear = () => { walk = undefined; };
+  field.addEventListener('change',clear);
+  const more = button('loadOpenCheckIns',async () => {
+    const client = api;
+    let response;
+    try { response = await client.request('attendance/open?'+(bounded ?
+      new URLSearchParams({cursor:next}) : 'offset='+next)); }
+    catch (error) {
+      if (error.message === 'CHECKOUT_SEARCH_CHANGED') {
+        next = '';
+        field.options.length = 1;
+        clear();
+      }
+      throw error;
+    }
+    if (client !== api || !field.isConnected) return;
+    const loaded = new Set([...field.options].map(option => option.value));
+    for (const row of response.rows.filter(row => !loaded.has(row.id))) field.append(new Option(
+      [displayName('subjects',row.subjectId),row.occurrence,prettyDate(row.closedAt),
+        bounded ? t('checkOutUnverified') : t('remainingCheckOut')+' '+row.remaining].join(' · '),row.id));
+    next = bounded ? response.nextCursor : response.nextOffset;
+    more.hidden = next === null;
+    if (next === null && field.options.length === 1) field.options[0].textContent = t('noOpenCheckIns');
+    else if (bounded && !response.rows.length && next !== null) status('continueCheckOut');
+  },'secondary');
+  return {choices,more,exhausted:() => next === null,continuing:() => Boolean(walk),
+    async prepare(value) {
+      if (!bounded) return true;
+      const id = value.linkedInId;
+      let result;
+      try {
+        result = await api.request('attendance/checkout?'+new URLSearchParams({in:id,cursor:walk ?? ''}));
+      } catch (error) {
+        if (error.message === 'CHECKOUT_SEARCH_CHANGED') clear();
+        throw error;
+      }
+      walk = result.nextCursor;
+      if (walk) { status('continueCheckOut'); return false; }
+      if (!result.remaining || !result.ticket) {
+        field.selectedOptions[0]?.remove();
+        field.value = '';
+        status('CHECKIN_REQUIRED',true);
+        return false;
+      }
+      value.checkoutTicket = result.ticket;
+      return true;
+    }};
+
+}
 function workflows(kind) {
   const session = state.session;
   if (session && session.kind !== kind) {
@@ -1576,23 +1668,55 @@ function workflows(kind) {
       categories.some(([id]) => id === lastCategory) ? lastCategory : categories[0]?.[0]);
     const fields = kind === 'attendance'
       ? [select('subjectId','subject',options('subjects')),select('action','action',choices(['in','out'])),
-          input('occurrence','occurrence'),input('startsAt','starts','','datetime-local')]
+          input('occurrence','occurrence','','text',linkedAttendance()),input('startsAt','starts','','datetime-local')]
       : [categoryField];
+    const checkout = kind === 'attendance' && linkedAttendance() ? checkoutSelector() : undefined;
+    const legacyFields = [...fields];
+    if (checkout) fields.push(checkout.choices,checkout.more);
     if (kind === 'loans') fields.push(select('mode','borrower',choices(['teacher','student'])),
-      select('action','action',choices(['borrow','return'])));
-    const prepare = form(fields,'prepare',data => {
+      select('action','action',choices(stockIssueEnabled() ? ['borrow','issue','return'] : ['borrow','return'])));
+    const v27 = linkedAttendance() || stockIssueEnabled();
+    const prepare = form(fields,'prepare',async data => {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
+      if (checkout && value.action === 'out') {
+        try { if (!await checkout.prepare(value)) return false; }
+        finally { updateAction(); }
+      }
       if (value.categoryId) chooseCategory(value.categoryId);
       if (kind !== 'attendance' && quantityEnabled()) {
         value.quantityMode = true;
-        if (kind === 'inventory') value.countInventory = true;
+        if (kind === 'inventory') {
+          if (stockIssueEnabled()) value.perItemQuantity = true;
+          else value.countInventory = true;
+        }
       }
       if (value.action === 'return' && state.capabilities?.includes('return-condition')) value.requireReturnCondition = true;
       return sessionAction('start',value);
     });
     prepare.dataset.sessionStart = '';
-    prepare.querySelector('button[type="submit"]').dataset.sessionWrite = '';
+    const startButton = prepare.querySelector('button[type="submit"]');
+    startButton.dataset.sessionWrite = '';
+    const action = prepare.querySelector('[name="action"]');
+    const updateAction = () => {
+      const selected = action?.value;
+      if (v27) startButton.textContent = t(selected === 'out' && checkout?.continuing() ? 'continueCheckOutButton' :
+        kind === 'inventory' ? 'startInventory' :
+        {in:'startAttendanceIn',out:'startAttendanceOut',borrow:'startBorrow',issue:'startIssue',return:'startReturn'}[selected]);
+      if (!checkout) return;
+      const linked = selected === 'out';
+      for (const label of legacyFields) {
+        const control = label.querySelector('input,select');
+        if (control === action) continue;
+        label.hidden = control.disabled = linked;
+      }
+      const field = checkout.choices.querySelector('select');
+      checkout.choices.hidden = field.disabled = !linked;
+      checkout.more.hidden = !linked || checkout.exhausted();
+    };
+    action?.addEventListener('change',updateAction);
+    checkout?.choices.addEventListener('change',updateAction);
+    updateAction();
     const category = categoryField?.querySelector('select');
     if (category) category.addEventListener('change',() => {
       chooseCategory(category.value);
@@ -1639,6 +1763,12 @@ function workflows(kind) {
     }));
     confirm.querySelector('button[type="submit"]').dataset.sessionWrite = '';
     parts.push(confirm);
+  } else if (session.action === 'issue' && session.pendingItemId && loanAuthority) {
+    const confirm = button('confirmIssue',() => sessionAction('confirm',{
+      id:session.id,itemId:session.pendingItemId,confirmation:session.pendingConfirmation,
+    }));
+    confirm.dataset.sessionWrite = '';
+    actions.append(confirm);
   } else if (session.requireReturnCondition && session.pendingItemId && loanAuthority) {
     const condition = select('condition','returnCondition',[['',t('selectReturnCondition')],
       ['ok',t('returnNormal')],['damaged',t('returnDamaged')]]);
@@ -1831,7 +1961,7 @@ function registryEvidence(pending) {
     return Boolean(old?.revoked && replacement?.personId && replacement.personId === old.personId);
   }
   if (route.startsWith('registry/import/')) {
-    const target = data.entity === 'students' ? 'people' : 'items';
+    const target = {students:'people',teachers:'people',assets:'items',offerings:'subjects'}[data.entity] ?? data.entity;
     return data.rows.every(row => {
       const entry = catalogRow(target,row.id);
       return entry && entry.name === row.name && (!row.uid || (target === 'items' ? entry.uid === uid(row.uid) :
@@ -2079,7 +2209,8 @@ function namedGroupValue(key,value = '',optional = false) {
 
 function referencePanel(content, sources) {
   const details = element('details',undefined,'setup-help');
-  details.append(element('summary',t('kicecReference')),element('p',t('kicecReferenceHint'),'muted'),...content);
+  details.append(element('summary',t('kicecReference')),element('p',kicecReference.campus+' · '+t('referenceAdmissionsYear')+' '+kicecReference.admissionsYear,'muted'),
+    element('p',t('kicecReferenceHint'),'muted'),...content);
   const links = element('div',undefined,'actions');
   for (const [key,url] of sources) {
     const link = element('a',t(key));
@@ -2319,6 +2450,8 @@ function guidedEditor(tableName,kind,row) {
   if (tableName === 'items') fields.push(scanUidField('uid','uid',row?.uid ?? '','fill-unassigned',row?.id),
     select('categoryId','category',options('categories'),row?.categoryId ?? lastCategory),
     ...(quantityEnabled() ? [
+      ...(stockIssueEnabled() ? [select('tagMode','tagMode',choices(['singleTag','pooledTag']).map(([,label],index) =>
+        [index ? 'pool' : 'single',label]),row?.tagMode ?? ((row?.quantity ?? 1) > 1 ? 'pool' : 'single'))] : []),
       quantityInput('quantity',1,999,row?.quantity ?? 1),
       quantityInput('damagedQuantity',0,999,row?.damagedQuantity ?? (row?.condition === 'damaged' ? row.quantity ?? 1 : 0)),
     ] : [select('condition','condition',choices(['ok','damaged']),row?.condition ?? 'ok')]));
@@ -2425,10 +2558,28 @@ function registry() {
   }
   if (reader === 'legacy') return registryLegacy();
   const sections = state.role === 'admin' ? Object.keys(guidedSections).filter(key => academicEnabled() || !['departments','courseDefinitions'].includes(key)) : ['courses','activities'];
-  if (!sections.includes(guidedSection)) guidedSection = 'courses';
+  const basic = ['departments','courseDefinitions'];
+  const grouped = stockIssueEnabled() && state.role === 'admin';
+  if (!sections.includes(guidedSection) && !(grouped && guidedSection === 'basicData')) guidedSection = 'courses';
+  if (grouped && guidedSection === 'basicData') {
+    return panel(element('h2',t('basicData')), ...basic.map(key => button(key,() => {
+      guidedSection = key; render();
+    })),button('registry',() => { guidedSection = 'teachers'; render(); },'secondary'));
+  }
   const [tableName,kind] = guidedSections[guidedSection];
   const tabs = element('div',undefined,'actions registry-tabs');
-  for (const section of sections) {
+  if (grouped) {
+    const basicButton = button('basicData',async () => {
+      if (hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+      await cancelCapture();
+      guidedSection = 'basicData';
+      selectedRow = guidedMode = personEnrolTarget = importPreview = undefined;
+      render();
+    },'app-bubble');
+    basicButton.prepend(uiIcon('settings'));
+    tabs.append(basicButton);
+  }
+  for (const section of grouped ? sections.filter(key => !basic.includes(key)) : sections) {
     const action = button(section,async () => {
       if (section === guidedSection || (hasDraft() && !window.confirm(t('registryDiscardDraft')))) return;
       await cancelCapture();
@@ -2440,15 +2591,19 @@ function registry() {
         selected?.classList.add('icon-pressed');
         selected?.addEventListener('animationend',() => selected.classList.remove('icon-pressed'),{once:true});
       }
-    },section === guidedSection ? '' : 'secondary');
-    if (guidedSections[section][0] === 'cards') action.prepend(uiIcon('rfid'));
+    },'app-bubble');
+    const icon = {teachers:'teacher',students:'registry',groups:'registry',courses:'registry',activities:'attendance',
+      items:'equipment',categories:'inventory',cards:'rfid',registryImport:'xlsx'}[section];
+    action.prepend(uiIcon(icon));
     action.setAttribute('aria-pressed',String(section === guidedSection));
     tabs.append(action);
   }
   const pending = element('div');
   pending.id = 'registry-write-check';
   pending.hidden = true;
-  if (!tableName) return panel(tabs,element('h2',t(guidedSection)),pending,importView('students'),importView('assets'));
+  if (!tableName) return panel(tabs,element('h2',t(guidedSection)),pending,
+    ...(stockIssueEnabled() ? ['students','teachers','departments','courseDefinitions','offerings','assets'] :
+      ['students','assets']).map(importView));
 
   const canCapture = state.role === 'admin' && state.capabilities?.includes('rfid-capture');
   const parts = [tabs,element('h2',t(guidedSection)),pending];
@@ -2485,7 +2640,8 @@ function registry() {
   const filter = classify ? groupFilters(drawRows) : undefined;
   const assignment = guidedSection === 'students' ? select('filterAssignment','studentGroup',[
     ['',t('allHistory')],['yes',t('classifiedStudent')],['no',t('unclassifiedStudent')]]) : undefined;
-  const category = tableName === 'items' ? select('filterCategory','category',[['',t('allHistory')],...options('categories')]) : undefined;
+  const category = tableName === 'items' ? select('filterCategory','category',[['',t('allHistory')],...options('categories')],lastCategory) : undefined;
+  category?.querySelector('select').addEventListener('change',event => chooseCategory(event.target.value));
   for (const control of [assignment,category].filter(Boolean)) {
     control.querySelector('select').required = false;
     control.addEventListener('change',drawRows);
@@ -2505,7 +2661,7 @@ function registry() {
     const label = record => {
       if (guidedSection === 'students') return groupOf(record)?.name ?? t('unclassifiedStudent');
       if (tableName === 'subjects') return Array.isArray(record.roster) ? t('selectedStudents')+' · '+record.roster.length : t('unassignedRoster');
-      if (tableName === 'items') return t(record.condition ?? 'healthUnknown');
+      if (tableName === 'items') return t(record.condition ?? 'healthUnknown')+' · '+((record.quantity ?? 1)-(record.issuedQuantity ?? 0));
       return record.revoked ? t('revoked') : record.active === false ? t('suspend') : '—';
     };
     rows.replaceChildren(table([...(tableName === 'groups' ? [] : ['id']),'name',guidedSection === 'students' ? 'studentGroup' :
@@ -2521,6 +2677,17 @@ function registry() {
         screen.querySelector('[name="name"],[name="id"]')?.focus();
       },'secondary'),
     ])));
+    if (tableName === 'categories' && stockIssueEnabled()) for (const record of visible.filter(row => row.active !== false)) {
+      rows.append(button('browseCategory',async () => {
+        if (hasDraft() && !window.confirm(t('registryDiscardDraft'))) return;
+        await cancelCapture();
+        chooseCategory(record.id);
+        guidedSection = 'items';
+        guidedMode = selectedRow = undefined;
+        render();
+      },'secondary'));
+      rows.lastElementChild.append(document.createTextNode(' · '+rowName(record)));
+    }
   }
   search.addEventListener('input',drawRows);
   parts.push(labelled('registrySearch',search),...[assignment,category,filter?.filters].filter(Boolean),rows);
@@ -2539,27 +2706,68 @@ function importView(kind) {
   file.accept = '.xlsx';
   file.required = true;
   const parts = [
-    element('h2',t(kind === 'students' ? 'studentImport' : 'assetImport')),
-    button('downloadTemplate',() => download(template(kind),kind+'-template.xlsx',xlsxType),'secondary'),
+    element('h2',t({students:'studentImport',assets:'assetImport',teachers:'teacherImport',departments:'departmentImport',
+      courseDefinitions:'definitionImport',offerings:'offeringImport'}[kind])),
+    button('downloadTemplate',() => download(template(kind,language),kind+'-template.xlsx',xlsxType),'secondary'),
     form([labelled('spreadsheetFile',file)],'previewImport',async data => {
       const file = data.get('workbook');
       if (!file || file.size > 2 * 1024 * 1024) throw new Error('INVALID_WORKBOOK');
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const rows = importWorkbook(bytes,kind);
+      const warnings = [];
+      const all = importWorkbook(bytes,kind).map((row,index) => {
+        if (kind === 'offerings') return {...row,year:Number(row.year),term:Number(row.term)};
+        if (kind !== 'students') return row;
+        const {id,name,uid,educationLevel,classYear,department,section} = row;
+        const values = [educationLevel,classYear,department,section];
+        if (!values.every(Boolean)) {
+          warnings.push({index,code:values.some(Boolean) ? 'importPartialGroup' : 'importBlankGroup',values});
+          return {id,name,uid};
+        }
+        const keys = ['educationLevel','classYear','department','section'];
+        const groups = liveGroups().filter(group => values.every((value,index) =>
+          String(group[keys[index]] ?? '') === value));
+        if (groups.length !== 1) warnings.push({index,code:'importExactGroupMissing',values});
+        return {id,name,uid,groupId:groups.length === 1 ? groups[0].id : '!'};
+      });
+      const seen = new Set();
+      for (const row of all) {
+        if (seen.has(row.id)) throw new Error('ID_ALREADY_ASSIGNED');
+        seen.add(row.id);
+      }
+      const rows = all.slice(0,40);
       const preview = await api.request('registry/import/preview',{entity:kind,rows});
-      importPreview = {entity:kind,rows,preview};
+      importPreview = {entity:kind,all,offset:0,rows,preview,warnings};
       render();
     }),
   ];
   if (importPreview?.entity === kind) {
-    const {preview,rows} = importPreview;
+    const {preview,rows,all,offset,warnings} = importPreview;
+    parts.push(element('p',t('importProgress')+' · '+offset+' / '+all.length));
+    if (!preview) {
+      parts.push(button('previewImport',async () => {
+        importPreview = {...importPreview,preview:await api.request('registry/import/preview',{entity:kind,rows})};
+        render();
+      }));
+      return panel(...parts);
+    }
     parts.push(element('p',t('rowsValidated')+' · '+preview.rows.length+' / '+rows.length));
-    if (preview.issues.length) parts.push(table(['importRow','problem'],preview.issues.map(row => [row.row,t(row.code)])));
-    if (preview.rows.length) parts.push(table(['id','name','uid'],preview.rows.map(({row,card}) =>
-      [row.id,row.name,row.uid ?? card?.id ?? '—'])));
+    const notices = warnings.filter(row => row.index >= offset && row.index < offset+rows.length);
+    if (notices.length) parts.push(table(['importRow','educationLevel','classYear','department','section','problem'],
+      notices.map(row => [row.index+2,...row.values,t(row.code)])));
+    if (preview.issues.length) parts.push(table(['importRow','problem'],preview.issues.map(row => [row.row+offset,t(row.code)])));
+    if (preview.rows.length) parts.push(table(['id','name','uid',...(kind === 'students' ? ['studentGroup'] : [])],
+      preview.rows.map(({row,card}) => [row.id,row.name,row.uid ?? card?.id ?? '—',
+        ...(kind === 'students' ? [catalogRow('groups',row.groupId)?.name ?? '—'] : [])])));
+
     if (preview.valid) parts.push(button('commitImport',async () => {
       if (!await registryWrite('registry/import/commit',{entity:kind,rows,revision:preview.revision})) return;
-      importPreview = undefined; render(); status('saved');
+      const next = offset+rows.length;
+      if (next >= all.length) {
+        importPreview = undefined; render(); status('saved');
+      } else {
+        importPreview = {entity:kind,all,offset:next,rows:all.slice(next,next+40),warnings};
+        render(); status('importPartial');
+      }
     }));
   }
   return panel(...parts);
@@ -2640,12 +2848,13 @@ function equipmentReport() {
   const wrapper = element('details',undefined,'setup-help');
   wrapper.append(element('summary',t('equipmentReport')));
   const consistent = () => reachable && loanAvailability && loanAvailability.revision === state?.loanRevision;
-  const keys = ['id','items','quantity','equipmentLoaned','equipmentDamaged','equipmentAvailable'];
+  const keys = ['id','items','quantity','equipmentLoaned','equipmentDamaged','equipmentAvailable',...(stockIssueEnabled() ? ['issuedQuantity'] : [])];
   const rows = () => (catalog?.items ?? []).filter(item => item.active !== false && !item.deleted).map(item => {
-    const total = item.quantity ?? 1;
+    const total = (item.quantity ?? 1)-(item.issuedQuantity ?? 0);
     const bad = item.damagedQuantity ?? (item.condition === 'damaged' ? total : 0);
     const loaned = consistent() ? loanAvailability.counts.get(item.id) ?? 0 : '—';
-    return [item.id,rowName(item),total,loaned,bad,typeof loaned === 'number' ? total-bad-loaned : '—'];
+    return [item.id,rowName(item),total,loaned,bad,typeof loaned === 'number' ? total-bad-loaned : '—',
+      ...(stockIssueEnabled() ? [item.issuedQuantity ?? 0] : [])];
   });
   const pageSize = 48;
   let offset = 0;
@@ -2933,7 +3142,7 @@ function connectionTone(label) {
   return label === 'connected' ? 'ready' : label === 'offlineDevice' ? 'problem' : 'waiting';
 }
 function compatibility() {
-  if (!api || !reachable || !navigator.onLine) return 'unknown';
+  if (!api || !reachable || reconnectProbe || !navigator.onLine) return 'unknown';
   const mode = readerCompatibility(state);
   return epochUnverified && mode !== 'incompatible' ? 'unknown' : mode;
 }

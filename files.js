@@ -1,8 +1,17 @@
 import {strFromU8, strToU8, unzipSync, zipSync} from './fflate.js';
 
 const columns = {
-  students:['id','name','uid'],
+  students:['id','name','uid','educationLevel','classYear','department','section'],
+  teachers:['id','name','uid'],
+  departments:['id','name'],
+  courseDefinitions:['id','name'],
+  offerings:['id','name','courseCode','year','term'],
   assets:['id','name','uid','categoryId','condition'],
+};
+const thai = {
+  id:'รหัส',name:'ชื่อ',uid:'รหัสบัตร RFID',educationLevel:'ระดับการศึกษา',classYear:'ชั้นปี',
+  department:'แผนก',section:'กลุ่มเรียน/ห้อง',courseCode:'รหัสวิชา',year:'ปีการศึกษา',
+  term:'ภาคเรียน',categoryId:'รหัสหมวด',condition:'สภาพ',
 };
 const archiveLimit = 2 * 1024 * 1024;
 const xmlLimit = 4 * 1024 * 1024;
@@ -38,8 +47,9 @@ export function csv(rows) {
   return '\uFEFF'+rows.map(row => row.map(quoted).join(',')).join('\r\n')+'\r\n';
 }
 
-export function template(entity) {
-  return workbook([columns[entity]]);
+export function template(entity,language) {
+  const keys = columns[entity];
+  return workbook([language === 'th' ? keys.map(key => thai[key]) : keys]);
 }
 
 function parse(bytes) {
@@ -79,7 +89,7 @@ export function importWorkbook(bytes, entity) {
   const rows = elements(parse(files['xl/'+target]),'row').map(row => {
     const cells = [];
     for (const cell of elements(row,'c')) {
-      const at = /^([A-E])([1-9]\d*)$/.exec(cell.getAttribute('r') ?? '');
+      const at = /^([A-G])([1-9]\d*)$/.exec(cell.getAttribute('r') ?? '');
       const type = cell.getAttribute('t');
       const value = elements(cell,'v')[0]?.textContent ?? '';
       if (!value && !elements(cell,'is').length && !elements(cell,'f').length) continue;
@@ -88,15 +98,19 @@ export function importWorkbook(bytes, entity) {
       if (cells[column] !== undefined) throw new Error('INVALID_WORKBOOK');
       if (type === 's' && /^\d+$/.test(value) && shared[Number(value)] !== undefined) cells[column] = shared[Number(value)].trim();
       else if (type === 'inlineStr') cells[column] = textRun(cell).trim();
+      else if ((!type || type === 'n') && /^\d+$/.test(value) &&
+          ['year','term','classYear'].includes(columns[entity][column])) cells[column] = value;
       else throw new Error('WORKBOOK_TEXT_REQUIRED');
     }
     return {at:Number(row.getAttribute('r')),cells};
   }).filter(row => row.cells.some(Boolean));
-  const expected = columns[entity];
   const header = rows.shift();
-  if (header?.at !== 1 || expected.some((value,index) => header.cells[index] !== value) ||
-      header.cells.length !== expected.length) throw new Error('INVALID_WORKBOOK_HEADERS');
-  if (!rows.length || rows.length > 100 || rows.some((row,index) =>
+  const expected = entity === 'students' && header?.cells.length === 3 ? columns.students.slice(0,3) : columns[entity];
+  if (header?.at !== 1 || header.cells.length !== expected.length ||
+      ![expected,expected.map(key => thai[key])].some(labels => labels.every((label,i) => header.cells[i] === label))) {
+    throw new Error('INVALID_WORKBOOK_HEADERS');
+  }
+  if (!rows.length || rows.length > 500 || rows.some((row,index) =>
     row.at !== index+2 || row.cells.length > expected.length)) throw new Error('INVALID_WORKBOOK_ROWS');
   return rows.map(row => Object.fromEntries(expected.map((key,i) => [key,row.cells[i] ?? ''])));
 }

@@ -330,3 +330,29 @@ button:active .rfid-wave,.icon-pressed .rfid-wave { animation:signal 500ms ease-
 @media (prefers-reduced-transparency:reduce) {
   header,.panel,#nav::before { backdrop-filter:none; background:#fbf8fe; }
 }
+
+/* App-style main and registry menus. The Dimple dock keeps its own styling. */
+.tiles { grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; }
+button.tile, button.app-bubble {
+  display:flex; flex-direction:column; align-items:center; justify-content:flex-start;
+  min-width:0; background:transparent; border:0; color:var(--ink);
+  box-shadow:none; text-align:center; gap:.4rem; overflow-wrap:anywhere;
+}
+button.tile:hover:not(:disabled), button.app-bubble:hover:not(:disabled) { box-shadow:none; }
+.tile span:last-child { flex:none; }
+.tile .module-icon, .app-bubble .button-icon {
+  width:3.3rem; height:3.3rem; padding:.72rem; border-radius:50%;
+  background:#fff; color:var(--accent); box-shadow:0 5px 12px #68488726;
+}
+.app-bubble[aria-pressed="true"] .button-icon { background:#e8ddfb; }
+.registry-tabs { align-items:flex-start; }
+.registry-tabs .app-bubble { width:clamp(5rem,20vw,8rem); }
+.scan-feedback.scan-popup {
+  position:fixed; z-index:5; inset:auto max(.8rem,env(safe-area-inset-right))
+    calc(6.8rem + env(safe-area-inset-bottom)) auto;
+  width:min(22rem,calc(100vw - 1.6rem)); max-height:35vh; overflow:auto;
+  display:flex; flex-wrap:wrap; align-items:center; gap:.4rem;
+  box-shadow:0 .22rem .85rem #43246932; pointer-events:none;
+}
+.scan-feedback.scan-popup button { pointer-events:auto; padding:.2rem .45rem; }
+@media(min-width:43rem) { .tiles { grid-template-columns:repeat(4,minmax(0,1fr)); } }

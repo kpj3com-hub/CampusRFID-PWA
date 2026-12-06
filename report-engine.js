@@ -24,18 +24,23 @@ export function calculateReport(history,catalog,{year,term} = {}) {
         out:null,durationSeconds:null,late:Date.parse(record.at) > Date.parse(round.startsAt)} : {...record,...identity};
       if (entry) present.push(value);
       if (!events.has(key)) events.set(key,[]);
-      events.get(key).push({entry,value,order,scanOrder,at:Date.parse(record.at),activity:round.subjectKind === 'activity'});
+      events.get(key).push({entry,value,order,scanOrder,roundId,linkedInId:round.linkedInId,at:Date.parse(record.at),activity:round.subjectKind === 'activity'});
     }
   }
   for (const group of events.values()) {
     group.sort((a,b) => a.at-b.at || a.order-b.order || a.scanOrder-b.scanOrder);
     const queue = [];
     let oldest = 0;
+    const eligible = new Map();
     for (const event of group) {
       if (event.entry) {
-        if (Number.isFinite(event.at)) queue.push(event);
-      } else if (Number.isFinite(event.at) && oldest < queue.length) {
-        const entry = queue[oldest++];
+        if (Number.isFinite(event.at)) { queue.push(event); eligible.set(event.roundId,event); }
+        continue;
+      }
+      while (oldest < queue.length && queue[oldest].value.out !== null) oldest++;
+      const entry = event.linkedInId ? eligible.get(event.linkedInId) : queue[oldest];
+      if (Number.isFinite(event.at) && entry) {
+        eligible.delete(entry.roundId);
         const {personId} = entry.value;
         entry.value.out = event.value.at;
         entry.value.durationSeconds = (event.at-entry.at)/1000;
