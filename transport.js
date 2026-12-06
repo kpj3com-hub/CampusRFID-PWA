@@ -4,8 +4,87 @@ export class ApiError extends Error {
     this.httpStatus = httpStatus;
   }
 }
+// The lock belongs to this origin and reader endpoint. The channel carries
+// a handover signal only. Each tab authenticates and reads its own state.
+export class ReaderLease {
+  constructor(endpoint,onYield) {
+    this.key = 'campus-reader:'+endpoint;
+    this.locks = globalThis.navigator?.locks;
+    this.onYield = onYield;
+    if (this.locks && typeof BroadcastChannel !== 'undefined') {
+      this.channel = new BroadcastChannel(this.key);
+      this.channel.onmessage = ({data}) => {
+        if (data === 'takeover' && this.active) void this.yield();
+      };
+    }
+  }
+
+  get active() { return Boolean(this.release); }
+
+  claim() {
+    if (this.closed) return Promise.resolve(false);
+    if (this.active) return Promise.resolve(!this.yielding);
+    if (this.pending) return this.pending;
+    if (Date.now() < (this.resumeAfter ?? 0)) return Promise.resolve(false);
+    if (!this.locks) {
+      this.release = () => {};
+      return Promise.resolve(true);
+    }
+    this.pending = new Promise(resolve => {
+      void this.locks.request(this.key,{ifAvailable:true},async lock => {
+        if (!lock || this.closed) { resolve(false); return; }
+        await new Promise(release => { this.release = release; resolve(true); });
+      }).catch(error => {
+        if (!this.closed && ['NotSupportedError','SecurityError'].includes(error.name)) {
+          this.locks = undefined;
+          this.channel?.close();
+          this.channel = undefined;
+          this.release = () => {};
+          resolve(true);
+        } else resolve(false);
+      });
+    }).finally(() => { this.pending = undefined; });
+    return this.pending;
+  }
+
+  async takeOver(signal) {
+    if (!this.channel) return this.claim();
+    this.resumeAfter = 0;
+    if (await this.claim()) return true;
+    if (this.closed || !this.channel || signal?.aborted) return false;
+    return new Promise(resolve => {
+      // Queue before signaling so the tab requesting takeover has priority.
+      void this.locks.request(this.key,{signal},async () => {
+        if (this.closed) { resolve(false); return; }
+        await new Promise(release => { this.release = release; resolve(true); });
+      }).catch(() => resolve(false));
+      this.channel.postMessage('takeover');
+    });
+  }
+
+  async yield() {
+    if (!this.active || this.yielding) return;
+    this.yielding = true;
+    try { await this.onYield(); }
+    finally {
+      this.resumeAfter = Date.now()+800;
+      const release = this.release;
+      this.release = undefined;
+      this.yielding = false;
+      release();
+    }
+  }
+
+  close() {
+    this.closed = true;
+    this.channel?.close();
+    void this.yield();
+  }
+}
+
 export class HttpTransport {
   #lifetime = new AbortController();
+  #tail;
   constructor(endpoint, credential, fetcher = globalThis.fetch.bind(globalThis)) {
     let url;
     try { url = new URL(endpoint); } catch { throw new ApiError('INVALID_ENDPOINT'); }
@@ -22,7 +101,19 @@ export class HttpTransport {
     this.#lifetime.abort();
   }
 
-  async request(route, value, signal) {
+  request(route,value,signal) {
+    const send = () => this.#send(route,value,signal);
+    const request = this.#tail ? this.#tail.then(send) : send();
+    const tail = request.catch(() => {});
+    this.#tail = tail;
+    void tail.then(() => { if (this.#tail === tail) this.#tail = undefined; });
+    return request;
+  }
+
+  idle() { return this.#tail; }
+
+  async #send(route, value, signal) {
+    if (this.readerAllowed && !this.readerAllowed()) throw new ApiError('READER_STANDBY');
     const writing = value !== undefined;
     if (writing) {
       const blocked = this.mutationBlock?.();

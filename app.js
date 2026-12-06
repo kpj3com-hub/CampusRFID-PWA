@@ -1,13 +1,13 @@
-import {HttpTransport} from './transport.js?v27';
-import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v27';
-import {menuIcon,takeIcon,flyIcon,stopIconFlight,updateDock} from './menu-ui.js?v27';
-import {forgetReportSnapshot,loadClientReport} from './report-data.js?v27';
+import {HttpTransport,ReaderLease} from './transport.js?v28';
+import {isRegistryEpoch,readerCompatibility} from './compatibility.js?v28';
+import {menuIcon,takeIcon,flyIcon,stopIconFlight,updateDock} from './menu-ui.js?v28';
+import {forgetReportSnapshot,loadClientReport} from './report-data.js?v28';
 import {parseProfile,verifyProfile,readRememberedOperator,rememberOperator} from './profile.js';
 import {pasteQrImage,qrImageTypes,scanQr,scanQrImage} from './qr-camera.js';
 import {certificateBytes,detectPlatform,platforms} from './setup.js';
-import {copy} from './i18n.js?v27';
-import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js?v27';
-import {kicecReference} from './academic-reference.js?v27';
+import {copy} from './i18n.js?v28';
+import {csv,download,importWorkbook,reportPdf,template,workbook} from './files.js?v28';
+import {kicecReference} from './academic-reference.js?v28';
 
 const pages = ['home','history','reports','connection'];
 const modules = ['attendance','loans','inventory','registry'];
@@ -49,6 +49,15 @@ let api;
 const savedProfileKey = 'campus-remembered-operator';
 const legacyProfileKey = 'campus-encrypted-profile';
 let pendingReconnect;
+let waitingLease;
+let manualWaiting = false;
+let standbyTimer;
+let takeoverRequest;
+const foregroundSettlers = new Set();
+let launchMisses = 0;
+const standbyNotice = document.createElement('div');
+standbyNotice.className = 'reader-standby';
+standbyNotice.hidden = true;
 let state;
 let sessionRecovery;
 let lastLocalSave;
@@ -88,9 +97,23 @@ let importPreview;
 const xlsxType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const screen = document.querySelector('#screen');
 const flash = document.querySelector('#flash');
+const flashMessage = document.querySelector('#flash-message');
+const dismissFlash = document.querySelector('#dismiss-flash');
+let toast;
+let toastTimer;
+function updateToast() {
+  if (!toast) return;
+  const {code,error,httpStatus,details,sticky} = toast;
+  flashMessage.textContent = [error ? errorDetail(code,httpStatus) : t(code),
+    ...details.map(([key,value]) => t(key)+' '+value)].join(' · ');
+  flashMessage.setAttribute('aria-live',error ? 'assertive' : 'polite');
+  dismissFlash.hidden = !sticky;
+  dismissFlash.textContent = t('closeDetails');
+}
+dismissFlash.addEventListener('click',() => { flash.hidden = true; });
 const recoveryNotice = document.createElement('div');
 recoveryNotice.hidden = true;
-screen.before(recoveryNotice);
+screen.before(standbyNotice,recoveryNotice);
 const installedMode = window.matchMedia('(display-mode: fullscreen), (display-mode: standalone)');
 let installPrompt;
 let installing = false;
@@ -125,13 +148,21 @@ function panel(...children) {
   out.append(...children);
   return out;
 }
-function status(message, error = false, httpStatus) {
-  flash.dataset.message = message === 'CONNECTION_FAILED' && !navigator.onLine ? 'WIFI_UNAVAILABLE' : message;
-  const code = flash.dataset.message;
-  flash.textContent = error ? errorDetail(code,httpStatus) : t(code);
+function status(message, error = false, httpStatus, options = {}) {
+  const code = message === 'CONNECTION_FAILED' && !navigator.onLine ? 'WIFI_UNAVAILABLE' : message;
+  const details = options.details ?? [];
+  const sticky = options.sticky ?? (error || code === 'continueCheckOut');
+  const key = JSON.stringify([code,error,httpStatus,details]);
+  if (!flash.hidden && toast?.key === key) return;
+  clearTimeout(toastTimer);
+  toast = {code,error,httpStatus,details,sticky,key};
+  flash.dataset.message = code;
   flash.dataset.httpStatus = Number.isInteger(httpStatus) ? String(httpStatus) : '';
   flash.classList.toggle('error',error);
+  flash.classList.toggle('warning',sticky && !error);
   flash.hidden = false;
+  updateToast();
+  if (!sticky) toastTimer = setTimeout(() => { flash.hidden = true; },options.duration ?? 3000);
 }
 let foregroundRequests = 0;
 let profileSwitching = false;
@@ -144,6 +175,98 @@ async function runBackground(run) {
   backgroundRequest = work;
   try { await work.done; }
   finally { if (backgroundRequest === work) backgroundRequest = undefined; }
+}
+
+function readerLease(endpoint) {
+  const previous = [api?.lease,waitingLease].find(lease => lease?.endpoint === endpoint);
+  if (previous) return previous;
+  const lease = new ReaderLease(endpoint,async () => {
+    if (api?.lease === lease) {
+      routeRead?.abort();
+      backgroundRequest?.controller.abort();
+    }
+    if (waitingLease === lease) pendingReconnect?.client.close();
+    if (foregroundRequests && (api?.lease === lease || waitingLease === lease)) {
+      await new Promise(resolve => { foregroundSettlers.add(resolve); });
+    }
+    if (api?.lease === lease) {
+      await api.idle();
+      reachable = false;
+      history = report = historyCache = undefined;
+      updateWorkConnection();
+      redrawEquipment?.();
+    }
+    if (api?.lease === lease || waitingLease === lease) scheduleReaderClaim();
+  });
+  lease.endpoint = endpoint;
+  return lease;
+}
+
+const selectedLease = () => manualWaiting ? waitingLease : api?.lease ?? waitingLease;
+function requireReaderLease(client) {
+  client.lease = readerLease(client.endpoint);
+  client.readerAllowed = () => client.lease.active && (!client.lease.yielding || foregroundRequests > 0);
+  return client.lease;
+}
+
+async function claimManualReader(lease) {
+  if (!document.hidden && await lease.claim()) return;
+  if (waitingLease && waitingLease !== lease) waitingLease.close();
+  waitingLease = lease;
+  manualWaiting = true;
+  scheduleReaderClaim();
+  throw new Error('READER_STANDBY');
+}
+
+function scheduleReaderClaim() {
+  clearTimeout(standbyTimer);
+  standbyTimer = setTimeout(claimVisibleReader,1800+Math.floor(Math.random()*500));
+  updateStandbyNotice();
+}
+
+async function claimVisibleReader() {
+  const lease = selectedLease();
+  if (!lease || lease.active || document.hidden || !navigator.onLine || takeoverRequest) return;
+  if (!await lease.claim()) { scheduleReaderClaim(); return; }
+  if (lease !== selectedLease() || document.hidden) { if (lease !== selectedLease() || !foregroundRequests) void lease.yield(); return; }
+  updateStandbyNotice();
+  if (api?.lease === lease) wakeEventPoll?.();
+  else if (!manualWaiting) void reconnectOnLaunch();
+}
+
+function updateStandbyNotice() {
+  const lease = selectedLease();
+  const show = Boolean(lease && (!lease.active || lease.yielding) && !document.hidden);
+  standbyNotice.hidden = !show;
+  if (!show) { delete standbyNotice.dataset.message; return; }
+  const message = language+Boolean(takeoverRequest)+Boolean(lease.channel);
+  if (standbyNotice.dataset.message === message) return;
+  standbyNotice.dataset.message = message;
+  standbyNotice.replaceChildren(element('p',t('READER_STANDBY')));
+  if (!lease.channel) return;
+  const takeover = element('button',t('readerTakeover'),'secondary');
+  takeover.type = 'button';
+  takeover.disabled = Boolean(takeoverRequest);
+  takeover.addEventListener('click',async () => {
+    if (takeoverRequest) return;
+    const controller = new AbortController();
+    takeoverRequest = controller;
+    updateStandbyNotice();
+    // A frozen window can retain its lock until the browser closes it.
+    const timer = setTimeout(() => controller.abort(),12000);
+    const acquired = await lease.takeOver(controller.signal);
+    clearTimeout(timer);
+    takeoverRequest = undefined;
+    if (acquired && lease === selectedLease() && !document.hidden) {
+      if (api?.lease === lease) wakeEventPoll?.();
+      else if (!manualWaiting) void reconnectOnLaunch();
+    } else {
+      if (acquired) void lease.yield();
+      scheduleReaderClaim();
+    }
+    updateStandbyNotice();
+  });
+  standbyNotice.append(takeover);
 }
 
 async function act(run) {
@@ -177,6 +300,8 @@ async function act(run) {
     status(failure,true,err.httpStatus);
   } finally {
     foregroundRequests--;
+    for (const resolve of foregroundSettlers) resolve();
+    foregroundSettlers.clear();
     updateLeaveDialog(failure);
   }
 }
@@ -300,12 +425,16 @@ async function refresh(client = api, reloadCatalog = false, signal) {
 
 function acceptStatus(client,current) {
   const epoch = current.registryEpoch;
+  if (catalog && Number.isSafeInteger(current.registryRevision) &&
+      catalog.registryRevision !== current.registryRevision) historyCache = undefined;
   const changed = isRegistryEpoch(epoch) && epoch !== client.dataEpoch;
   if (changed) {
     routeRead?.abort();
     forgetReportSnapshot(client);
     catalog = catalogLoading = history = report = selectedRow = importPreview = loanAvailability = undefined;
     lastLocalSave = lastRegistryVerified = registryUncertain = sessionRecovery = latestWorkflowScan = capture = undefined;
+    historyCache = undefined;
+    clearScanFeedback();
     ++viewRequest;
     homeCatalogRequested = false;
     historyScope = '';
@@ -317,6 +446,7 @@ function acceptStatus(client,current) {
     for (const dialog of document.querySelectorAll('dialog[open]:not([data-reset-writing])')) dialog.close();
   }
   state = current;
+  observeBackup(current.sync);
   if (isRegistryEpoch(epoch)) client.dataEpoch = epoch;
   const mode = readerCompatibility(current);
   if (mode === 'compatible' || mode === 'legacy') epochUnverified = false;
@@ -378,6 +508,7 @@ async function reconcileSession(pending) {
 async function sessionAction(action, data) {
   if (sessionRecovery) return false;
   const client = api;
+  historyCache = undefined;
   let message, confirmedStart;
   try {
     const reply = await client.request('session/'+action,{
@@ -431,6 +562,7 @@ async function loadReport(client,filters,signal) {
   return merged;
 }
 let viewRequest = 0;
+let historyCache;
 let reportPage = 0;
 async function updateView(signal) {
   const client = api;
@@ -442,9 +574,16 @@ async function updateView(signal) {
       const [key,value] = historyScope.split(':');
       query.set(key,value);
     }
-    const rows = await client.request('history?'+query,undefined,signal);
+    const key = query.toString();
+    const epoch = client.dataEpoch;
+    const revision = state.eventCursor;
+    const cached = reachable && epoch && Number.isSafeInteger(revision) && historyCache?.client === client &&
+      historyCache.epoch === epoch && historyCache.key === key && historyCache.revision === revision &&
+      performance.now()-historyCache.at < 8000;
+    const rows = cached ? historyCache.rows : await client.request('history?'+key,undefined,signal);
     if (signal?.aborted || client !== api || requestedPage !== page || request !== viewRequest) return;
     history = rows;
+    if (!cached) historyCache = {client,epoch,key,revision,rows,at:performance.now()};
   }
   if (requestedPage === 'reports') {
     const currentFilter = filter;
@@ -656,7 +795,7 @@ async function showRoute(next, cancelLocalCapture = false) {
   const cancellation = cancelLocalCapture && capture && next !== 'registry' ? cancelCapture() : undefined;
   if (page === 'setup' && next !== 'setup') setupProfile = setupProof = setupVerification = undefined;
   if (page === 'registry' && next !== 'registry') guidedMode = selectedRow = personEnrolTarget = undefined;
-  flash.hidden = true;
+  if (!toast?.sticky && !toast?.code.startsWith('backupOutcome')) flash.hidden = true;
   page = next;
   if (page === 'history') historyOffset = 0;
   render();
@@ -683,8 +822,9 @@ async function showRoute(next, cancelLocalCapture = false) {
 }
 async function showPageData(signal) {
   const client = api;
-  if (!client || (page === 'registry' && readerCompatibility(state) === 'incompatible')) return;
-  if (!catalog) {
+  if (!client || !client.readerAllowed() || (page === 'registry' && readerCompatibility(state) === 'incompatible')) return;
+  const revision = state?.registryRevision;
+  if (!catalog || (Number.isSafeInteger(revision) && catalog.registryRevision !== revision)) {
     const loading = client.request('catalog',undefined,signal);
     catalogLoading = loading;
     render();
@@ -699,7 +839,7 @@ async function showPageData(signal) {
   if (api === client && !signal?.aborted && ['history','reports'].includes(page)) await updateView(signal);
 }
 function pollingPaused() {
-  return foregroundRequests || routeRead || capture || document.hidden || !navigator.onLine;
+  return foregroundRequests || routeRead || capture || document.hidden || !navigator.onLine || !api?.lease.active || api.lease.yielding;
 }
 function preserveEditing() {
   const editing = document.activeElement;
@@ -724,6 +864,7 @@ function useCatalog(records) {
     throw new Error('DATA_EPOCH_CHANGED');
   }
   catalog = records;
+  if (Number.isSafeInteger(records?.registryRevision)) state.registryRevision = records.registryRevision;
   if (Number.isSafeInteger(records?.loanRevision) && Array.isArray(records.loanedItemIds)) {
     if (!loanAvailability || records.loanRevision >= loanAvailability.revision) {
       const counts = new Map();
@@ -761,23 +902,24 @@ function rememberWorkflowScan(events, round) {
 }
 
 async function loadHomeCatalog(client,signal) {
-  if (page !== 'home' || !state?.session || catalog || homeCatalogRequested) return;
+  if (page !== 'home' || !state?.session || catalog || homeCatalogRequested || !client.readerAllowed()) return;
   homeCatalogRequested = true;
   try {
     const records = await client.request('catalog',undefined,signal);
     if (client === api && !signal?.aborted) useCatalog(records);
     else if (client === api) homeCatalogRequested = false;
   } catch {
-    if (client === api && signal?.aborted) homeCatalogRequested = false;
+    if (client === api) homeCatalogRequested = false;
   }
 }
 
 async function watch(client, connectionSignal) {
-  let cursor = 0;
-  let initialized = false, misses = 0, catalogDirty = false, lastSync = 0;
+  let cursor = state.eventCursor ?? 0;
+  let initialized = Number.isSafeInteger(state.eventCursor), misses = 0, catalogDirty = false, lastSync = 0;
   while (!connectionSignal.aborted && client === api) {
     const working = Boolean(state?.session);
-    const interval = misses ? Math.min(12000,750 * 2 ** Math.min(misses,4)) :
+    const suspended = document.hidden || !client.lease.active || client.lease.yielding;
+    const interval = suspended ? 8000 : misses ? Math.min(12000,750 * 2 ** Math.min(misses,4)) :
       working ? 300 : page === 'backup' || state?.sync?.sending ? 2000 : 8000;
     await waitForEventPoll(interval + Math.floor(Math.random()*(reachable && state?.session ? 25 : 300)));
     if (connectionSignal.aborted || client !== api) return;
@@ -789,22 +931,24 @@ async function watch(client, connectionSignal) {
       try {
         const query = new URLSearchParams({after:cursor,snapshot:1,immediate:1,compact:1});
         if (client.dataEpoch) query.set('epoch',client.dataEpoch);
-        const compactFeed = initialized && reachable && state.capabilities?.includes('compact-events') && client.dataEpoch;
+        const compactFeed = initialized && reachable && !misses && state.capabilities?.includes('compact-events') && client.dataEpoch;
         if (compactFeed) query.set('pulse','1');
         if (Date.now()-lastSync >= (working ? 4000 : 1800)) {
           if (lastLocalSave) query.set('backupId',lastLocalSave);
-          if (page === 'home' || page === 'backup') query.set('backup','1');
+          if (page === 'home' || page === 'backup' || backupAttempt) query.set('backup','1');
           if (query.has('backup') || query.has('backupId')) lastSync = Date.now();
         }
         const feed = await client.request('events?'+query,undefined,signal);
         if (stale()) return;
         if (feed.reset && feed.registryEpoch && feed.registryEpoch !== client.dataEpoch) {
-          await refresh(client,false,signal);
+          if (feed.snapshot?.role === state.role) acceptStatus(client,feed.snapshot);
+          else await refresh(client,false,signal);
           if (stale()) return;
           reachable = true;
           if (catalogPages.has(page) && !state.resetPending) await showPageData(signal);
           else render();
           cursor = feed.cursor;
+          state.eventCursor = cursor;
           initialized = true;
           catalogDirty = false;
           return;
@@ -813,7 +957,7 @@ async function watch(client, connectionSignal) {
         reconnectProbe = false;
         misses = 0;
         const backupChanged = feed.sync && JSON.stringify(feed.sync) !== JSON.stringify(state.sync);
-        if (feed.sync) state.sync = feed.sync;
+        if (feed.sync) { state.sync = feed.sync; observeBackup(feed.sync); }
         if (!feed.events.length && !feed.reset) {
           if (state.resetPending && !recovering) {
             await refresh(client,false,signal);
@@ -821,7 +965,6 @@ async function watch(client, connectionSignal) {
             render();
           }
           if (recovering) {
-            const wasActive = state.session;
             await refresh(client,false,signal);
             if (stale()) return;
             reachable = true;
@@ -829,7 +972,8 @@ async function watch(client, connectionSignal) {
             updateWorkConnection();
             if (page === 'home') await loadHomeCatalog(client,signal);
             if (stale()) return;
-            if (!preserveEditing() || (hasSessionDraft() && state.session)) render();
+            if (!preserveEditing() && catalogPages.has(page)) await showPageData(signal);
+            else if (!preserveEditing() || (hasSessionDraft() && state.session)) render();
             else redrawEquipment?.();
           }
           if (catalogDirty && catalog && !preserveEditing()) {
@@ -841,10 +985,12 @@ async function watch(client, connectionSignal) {
           }
           if (backupChanged) updateBackupEvidence();
           cursor = feed.cursor;
+          state.eventCursor = cursor;
           initialized = true;
           return;
         }
         const changed = feed.reset || feed.events.some(event => event.type === 'registry.changed');
+        if (changed || feed.events.some(event => event.type === 'session.closed')) historyCache = undefined;
         catalogDirty ||= changed;
         const readCatalog = catalogDirty && Boolean(catalog) && !preserveEditing();
         const wasActive = state?.session;
@@ -873,7 +1019,7 @@ async function watch(client, connectionSignal) {
           if (stale()) return;
         }
         reachable = true;
-        if (feed.sync) state.sync = feed.sync;
+        if (feed.sync) { state.sync = feed.sync; observeBackup(feed.sync); }
         for (const event of feed.events) {
           if (event.data) applyLoanChange(event.data);
           if (initialized && event.type === 'session.closed' && event.data?.transactionId &&
@@ -897,6 +1043,7 @@ async function watch(client, connectionSignal) {
         if (['reports','history'].includes(page) && !feed.reset &&
             !feed.events.some(event => ['registry.changed','session.closed'].includes(event.type))) {
           cursor = feed.cursor;
+          state.eventCursor = cursor;
           initialized = true;
           return;
         }
@@ -906,12 +1053,14 @@ async function watch(client, connectionSignal) {
         else redrawEquipment?.();
         if (!stale()) {
           cursor = feed.cursor;
+          state.eventCursor = cursor;
           initialized = true;
         }
       } catch (error) {
         if (stale()) return;
         ++misses;
         const transient = error.message === 'CONNECTION_FAILED' && navigator.onLine && misses === 1;
+        if (error.message === 'CONNECTION_FAILED') showBackupUnconfirmed();
         reconnectProbe = transient;
         if (transient) updateWorkConnection();
         else if (reachable) {
@@ -944,7 +1093,15 @@ async function activateConnection(client, current, restoreRoute = false) {
   routeRead?.abort();
   eventLoop?.abort();
   wakeEventPoll?.();
-  api?.close();
+  const previous = api;
+  previous?.close();
+  if (previous?.lease !== client.lease) previous?.lease.close();
+  if (waitingLease && waitingLease !== client.lease) waitingLease.close();
+  waitingLease = undefined;
+  manualWaiting = false;
+  launchMisses = 0;
+  backupAttempt = historyCache = undefined;
+  clearScanFeedback();
   catalog = catalogLoading = history = report = selectedRow = importPreview = loanAvailability = undefined;
   homeCatalogRequested = false;
   filter = {};
@@ -983,9 +1140,11 @@ async function connectProfile(profile) {
   if (foregroundRequests !== 1 || capture) throw new Error('PROFILE_ACTIVE');
   if (!profile) throw new Error('INVALID_PROFILE');
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
+  const lease = requireReaderLease(candidate);
   profileSwitching = true;
   updateWorkConnection();
   try {
+    await claimManualReader(lease);
     const proof = profile === setupProfile && setupVerification && performance.now() - setupVerification.at < 5000;
     const current = proof && !api ? setupVerification.current : await candidate.request('status');
     verifyProfile(profile,current);
@@ -996,7 +1155,10 @@ async function connectProfile(profile) {
     if (profile.role === 'operator') localStorage.setItem(savedProfileKey,rememberOperator(profile,current));
     await activateConnection(candidate,current);
   } catch (error) {
-    if (api !== candidate) candidate.close();
+    if (api !== candidate) {
+      candidate.close();
+      if (api?.lease !== lease && waitingLease !== lease) lease.close();
+    }
     throw error;
   } finally {
     profileSwitching = false;
@@ -1006,13 +1168,22 @@ async function connectProfile(profile) {
 
 async function reconnectOnLaunch(retry = false) {
   const profile = savedOperator();
-  if (!profile?.auto || pendingReconnect || api) return;
-  if (foregroundRequests || (retry && (document.hidden || !navigator.onLine || preserveEditing() || page !== 'home'))) {
+  if (!profile?.auto || pendingReconnect || api || manualWaiting) return;
+  if (document.hidden || !navigator.onLine || foregroundRequests || (retry && preserveEditing())) {
     clearTimeout(launchRetry);
     launchRetry = setTimeout(() => reconnectOnLaunch(true),8000);
     return;
   }
   const client = new HttpTransport(profile.endpoint,profile.credential);
+  const lease = requireReaderLease(client);
+  if (waitingLease && waitingLease !== lease) waitingLease.close();
+  waitingLease = lease;
+  if (!await lease.claim()) { client.close(); scheduleReaderClaim(); return; }
+  if (api || pendingReconnect || document.hidden || waitingLease !== lease) {
+    client.close();
+    if (api?.lease !== lease && !pendingReconnect) void lease.yield();
+    return;
+  }
   const attempt = {client,done:client.request('status')};
   pendingReconnect = attempt;
   render();
@@ -1026,19 +1197,31 @@ async function reconnectOnLaunch(retry = false) {
     if (pendingReconnect !== attempt) return;
     pendingReconnect = undefined;
     client.close();
+    if (lease.yielding || document.hidden) return;
     render();
     status(error.message,true);
-    if (error.message === 'CONNECTION_FAILED') launchRetry = setTimeout(() => reconnectOnLaunch(true),8000);
+    if (error.message === 'CONNECTION_FAILED') {
+      launchMisses++;
+      clearTimeout(launchRetry);
+      launchRetry = setTimeout(() => reconnectOnLaunch(true),
+        Math.min(20000,2000*2**Math.min(launchMisses,4))+Math.floor(Math.random()*1000));
+    } else {
+      waitingLease = undefined;
+      lease.close();
+      updateStandbyNotice();
+    }
   }
 }
 
 async function checkSetupProfile(profile) {
   const candidate = new HttpTransport(profile.endpoint,profile.credential);
+  const lease = requireReaderLease(candidate);
   setupProof = 'checking';
   setupVerification = undefined;
   flash.hidden = true;
   render();
   try {
+    await claimManualReader(lease);
     const current = await candidate.request('status');
     verifyProfile(profile,current);
     if (profile === setupProfile) {
@@ -1052,6 +1235,7 @@ async function checkSetupProfile(profile) {
     if (profile === setupProfile) setupProof = {code,httpStatus:error.httpStatus};
   } finally {
     candidate.close();
+    if (api?.lease !== lease && waitingLease !== lease) lease.close();
   }
   if (profile === setupProfile && page === 'setup') render();
 }
@@ -1379,12 +1563,15 @@ function connection() {
       input('endpoint','endpoint',suggested,'url'), input('credential','credential','','password'),
     ],'connect',async data => {
       const candidate = new HttpTransport(data.get('endpoint'),data.get('credential'));
+      const lease = requireReaderLease(candidate);
       try {
+        await claimManualReader(lease);
         const current = await candidate.request('status');
         if (!['admin','operator'].includes(current.role)) throw new Error('PROFILE_MISMATCH');
         await activateConnection(candidate,current);
       } catch (error) {
         candidate.close();
+        if (api?.lease !== lease && waitingLease !== lease) lease.close();
         throw error;
       }
     })));
@@ -1398,12 +1585,16 @@ function connectionActions() {
         localStorage.setItem(savedProfileKey,JSON.stringify({endpoint,credential,auto:false}));
       }
       await cancelCapture();
+      if (waitingLease && waitingLease !== api.lease) waitingLease.close();
+      waitingLease = undefined;
+      manualWaiting = false;
       routeRead?.abort();
-      eventLoop?.abort(); wakeEventPoll?.(); api.close(); catalogLoading = undefined;
+      eventLoop?.abort(); wakeEventPoll?.(); api.close(); api.lease.close(); catalogLoading = undefined;
       api = state = catalog = history = report = selectedRow = loanAvailability = undefined;
       homeCatalogRequested = false;
       sessionRecovery = registryUncertain = lastLocalSave = lastRegistryVerified = undefined;
-      resetRecovery = undefined;
+      resetRecovery = backupAttempt = historyCache = undefined;
+      clearScanFeedback();
       clearTimeout(launchRetry);
       latestWorkflowScan = undefined; reachable = reconnectProbe = false;
       filter = {}; historyScope = ''; historyOffset = 0; importPreview = undefined;
@@ -1427,32 +1618,34 @@ function attendanceCounts(inCount,outCount) {
   return counts;
 }
 
-let popupScan, popupDeadline = 0;
+let popupScan, scanPopup, scanPopupTimer;
+function clearScanFeedback() {
+  clearTimeout(scanPopupTimer);
+  scanPopup?.remove();
+  scanPopup = popupScan = undefined;
+}
 function scanFeedback(scan) {
-  if (!scan) return document.createDocumentFragment();
-  if (scan !== popupScan) {
-    popupScan = scan;
-    popupDeadline = scan.error ? Number.POSITIVE_INFINITY : performance.now()+1050;
-  }
-  const remaining = popupDeadline-performance.now();
-  if (remaining <= 0) return document.createDocumentFragment();
+  if (!scan || scan === popupScan) return;
+  clearScanFeedback();
+  popupScan = scan;
   const tone = scan.error ? 'problem' : scan.pending ? 'waiting' : 'ready';
   const result = element('div',undefined,'scan-feedback scan-popup '+tone);
+  scanPopup = result;
   result.setAttribute('role','status');
   result.append(element('strong',t(scan.error ? 'scanFailed' : scan.pending ?
     'scanPending' : scan.saved ? 'scanSaved' : 'scanOk')));
   if (scan.error) {
     const dismiss = element('button',t('closeDetails'),'secondary');
     dismiss.type = 'button';
-    dismiss.addEventListener('click',() => { popupDeadline = 0; result.remove(); });
+    dismiss.addEventListener('click',() => result.remove());
     result.append(element('span',errorText(scan.error),'scan-name'),dismiss);
   } else {
     const names = [scan.personId && displayName('people',scan.personId),
       scan.itemId && displayName('items',scan.itemId)].filter(Boolean);
     if (names.length) result.append(element('span',names.join(' / '),'scan-name'));
-    setTimeout(() => result.remove(),remaining);
+    scanPopupTimer = setTimeout(() => result.remove(),1050);
   }
-  return result;
+  screen.before(result);
 }
 
 async function showLoanDetails(item) {
@@ -1500,8 +1693,9 @@ function equipmentTile(item,key,canOpen,loaned) {
     element('div',undefined,'equipment-tile');
   const mark = element('span',undefined,'health-dot '+equipmentTones[key]);
   mark.setAttribute('aria-hidden','true');
-  card.replaceChildren(uiIcon('equipment'),element('strong',rowName(item) ?? item.id),
-    mark,element('span',t(key)+(loaned && key === 'equipmentDamaged' ? ' · '+t('equipmentLoaned') : '')));
+  const label = element('span',undefined,'equipment-tile-status');
+  label.append(mark,element('span',t(key)+(loaned && key === 'equipmentDamaged' ? ' · '+t('equipmentLoaned') : '')));
+  card.replaceChildren(uiIcon('equipment'),element('strong',rowName(item) ?? item.id),label);
   return card;
 }
 
@@ -1530,24 +1724,30 @@ function equipmentBoard(kind,category,session) {
       (catalog?.items ?? []).filter(row => row.categoryId === category() && row.active !== false && !row.deleted);
     const totals = new Map((inventory ? ['inventoryFound','inventoryMissing','equipmentUnknown'] :
       ['equipmentAvailable','equipmentLoaned','equipmentDamaged','equipmentUnknown']).map(key => [key,0]));
+    let total = 0, issued = 0;
     const search = equipmentQuery.trim().toLocaleLowerCase();
     const visible = [];
     for (const item of items) {
-      const loaned = snapshot?.get(item.id);
-      const quantity = (item.quantity ?? 1)-(item.issuedQuantity ?? 0);
-      const bad = item.damagedQuantity ?? (item.condition === 'damaged' ? quantity : 0);
+      const original = item.quantity ?? 1;
+      const consumed = item.issuedQuantity ?? 0;
+      const quantity = Math.max(0,original-consumed);
+      const bad = Math.min(quantity,item.damagedQuantity ?? (item.condition === 'damaged' ? quantity : 0));
+      const loaned = Math.min(quantity-bad,snapshot?.get(item.id) ?? 0);
+      const available = snapshot && item.condition === 'ok' ? quantity-bad-loaned : 0;
+      const unknown = quantity-available-loaned-bad;
       const key = inventory ? (!live || !Array.isArray(session?.missing) ? 'equipmentUnknown' :
         missing.has(item.id) ? 'inventoryMissing' : 'inventoryFound') :
-        !live ? 'equipmentUnknown' : item.condition === 'damaged' ? 'equipmentDamaged' :
-          loaned ? 'equipmentLoaned' : snapshot && item.condition === 'ok' ? 'equipmentAvailable' : 'equipmentUnknown';
-      if (inventory || !snapshot) totals.set(key,totals.get(key)+(inventory ? 1 : quantity));
+        !live ? 'equipmentUnknown' : loaned ? 'equipmentLoaned' : bad ? 'equipmentDamaged' :
+          available ? 'equipmentAvailable' : 'equipmentUnknown';
+      if (inventory) totals.set(key,totals.get(key)+1);
       else {
-        totals.set('equipmentAvailable',totals.get('equipmentAvailable')+quantity-bad-(loaned ?? 0));
-        totals.set('equipmentDamaged',totals.get('equipmentDamaged')+bad);
-        totals.set('equipmentLoaned',totals.get('equipmentLoaned')+(loaned ?? 0));
+        total += original;
+        issued += consumed;
+        for (const [name,amount] of [['equipmentAvailable',available],['equipmentLoaned',loaned],
+          ['equipmentDamaged',bad],['equipmentUnknown',unknown]]) totals.set(name,totals.get(name)+amount);
       }
       if (inventory || !search || [item.id,item.name,item.nameEn].some(value => value?.toLocaleLowerCase().includes(search))) {
-        visible.push({item,key,loaned,quantity,bad});
+        visible.push({item,key,loaned,original,consumed,quantity,bad,available,unknown});
       }
     }
     const summary = element('div',undefined,'actions equipment-summary');
@@ -1562,7 +1762,9 @@ function equipmentBoard(kind,category,session) {
       progress.setAttribute('aria-label',t('inventoryProgress'));
       summary.append(progress);
     } else {
+      summary.append(element('strong',t('equipmentTotal')+' · '+total));
       for (const [key,count] of totals) summary.append(element('span',t(key)+' · '+count));
+      if (issued) summary.append(element('span',t('issuedQuantity')+' · '+issued));
       if (live && !snapshot && Number.isSafeInteger(state?.loanRevision)) summary.append(button('refreshEquipment',async () => {
         const client = api;
         const records = await client.request('catalog');
@@ -1572,13 +1774,16 @@ function equipmentBoard(kind,category,session) {
     const grid = element('div',undefined,'equipment-grid');
     const offset = Math.min(equipmentPage[kind],Math.max(0,Math.floor((visible.length-1)/equipmentPageSize)*equipmentPageSize));
     equipmentPage[kind] = offset;
-    for (const {item,key,loaned,quantity,bad} of visible.slice(offset,offset+equipmentPageSize)) {
+    for (const {item,key,loaned,original,consumed,quantity,bad,available,unknown} of visible.slice(offset,offset+equipmentPageSize)) {
       const tile = equipmentTile(item,key,Boolean(loaned),loaned);
-      if (quantity > 1) {
-        const detail = inventory ? t('quantity')+' · '+quantity :
-          [t('quantity')+' '+quantity,t('equipmentAvailable')+' '+(snapshot ? quantity-bad-(loaned ?? 0) : '—'),
-            t('equipmentLoaned')+' '+(snapshot ? loaned ?? 0 : '—'),t('equipmentDamaged')+' '+bad].join(' · ');
-        tile.append(element('span',detail));
+      if (inventory && quantity > 1) tile.append(element('span',t('quantity')+' · '+quantity,'equipment-tile-quantity'));
+      if (!inventory && (original > 1 || consumed)) {
+        const detail = element('span',undefined,'equipment-tile-quantity');
+        const counts = [['equipmentTotal',original],['equipmentAvailable',available],['equipmentLoaned',loaned],
+          ['equipmentDamaged',bad],['equipmentUnknown',unknown]];
+        if (consumed) counts.push(['issuedQuantity',consumed]);
+        for (const [label,value] of counts) detail.append(element('span',t(label)+' '+value));
+        tile.append(detail);
       }
       grid.append(tile);
     }
@@ -1661,7 +1866,7 @@ function workflows(kind) {
   }
   const scan = latestWorkflowScan?.kind === kind && (!session || latestWorkflowScan.id === session.id)
     ? latestWorkflowScan : undefined;
-  const latest = scanFeedback(scan);
+  scanFeedback(scan);
   if (!session) {
     const categories = options('categories');
     const categoryField = kind === 'attendance' ? undefined : select('categoryId','category',categories,
@@ -1675,7 +1880,7 @@ function workflows(kind) {
     if (checkout) fields.push(checkout.choices,checkout.more);
     if (kind === 'loans') fields.push(select('mode','borrower',choices(['teacher','student'])),
       select('action','action',choices(stockIssueEnabled() ? ['borrow','issue','return'] : ['borrow','return'])));
-    const v27 = linkedAttendance() || stockIssueEnabled();
+    const actionLabels = linkedAttendance() || stockIssueEnabled();
     const prepare = form(fields,'prepare',async data => {
       const value = {...Object.fromEntries(data),kind};
       if (value.startsAt) value.startsAt = new Date(value.startsAt).toISOString();
@@ -1700,7 +1905,7 @@ function workflows(kind) {
     const action = prepare.querySelector('[name="action"]');
     const updateAction = () => {
       const selected = action?.value;
-      if (v27) startButton.textContent = t(selected === 'out' && checkout?.continuing() ? 'continueCheckOutButton' :
+      if (actionLabels) startButton.textContent = t(selected === 'out' && checkout?.continuing() ? 'continueCheckOutButton' :
         kind === 'inventory' ? 'startInventory' :
         {in:'startAttendanceIn',out:'startAttendanceOut',borrow:'startBorrow',issue:'startIssue',return:'startReturn'}[selected]);
       if (!checkout) return;
@@ -1723,14 +1928,14 @@ function workflows(kind) {
       equipmentPage[kind] = 0;
       redrawEquipment?.();
     });
-    return panel(latest,backupEvidence(true),prepare,...(kind === 'loans' ? [equipmentBoard('loans',() => category.value)] : []));
+    return panel(backupEvidence(true),prepare,...(kind === 'loans' ? [equipmentBoard('loans',() => category.value)] : []));
   }
   const awaiting = session.stage === 'await_teacher';
   const prompt = awaiting ? 'scanTeacher' : kind === 'attendance' ? 'scanStudents' :
     session.mode === 'student' ? 'scanLoans' : 'scanItems';
   const count = session.recordCount ?? (Array.isArray(session.records) ? session.records.length : undefined);
   const parts = [element('p',t('activeRound')+' · '+t(kind)),element('h2',t(prompt)),
-    element('p',t('count')+' · '+(count ?? '—')),latest,backupEvidence(true)];
+    element('p',t('count')+' · '+(count ?? '—')),backupEvidence(true)];
   if (session.teacherId) parts.push(element('p',t('teacher')+' · '+displayName('people',session.teacherId)));
   if (session.borrowerId) parts.push(element('p',t('borrowerName')+' · '+displayName('people',session.borrowerId)));
   if (kind === 'attendance') parts.push(attendanceCounts(session.action === 'in' ? count : undefined,
@@ -2980,6 +3185,30 @@ function reportView() {
       displayName('people',row.personId),activityDuration(row.durationSeconds ?? Math.round(row.hours*3600000)/1000),
     ])));
 }
+let backupAttempt;
+function showBackupUnconfirmed() {
+  if (!backupAttempt || backupAttempt.unconfirmed) return;
+  backupAttempt.unconfirmed = true;
+  status('backupOutcomeUnknown',false,undefined,{sticky:true});
+}
+function observeBackup(sync) {
+  if (!backupAttempt || !sync) return;
+  if (sync.attempt !== backupAttempt.id) {
+    if (backupAttempt.accepted) showBackupUnconfirmed();
+    return;
+  }
+  if (sync.sending || sync.phase === 'running') return;
+  const {total,delivered,failed,pending,phase} = sync;
+  if (![total,delivered,failed,pending].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      !total || delivered+failed > total) { showBackupUnconfirmed(); return; }
+  if (phase === 'complete' && delivered === total && failed === 0) {
+    status('backupOutcomeComplete',false,undefined,{duration:2000,details:[['acknowledged',delivered]]});
+  } else if (phase === 'failed' || phase === 'paused') {
+    status(delivered ? 'backupOutcomePartial' : phase === 'paused' ? 'backupPaused' : 'backupOutcomeFailed',
+      !delivered && phase === 'failed',undefined,{sticky:true,details:[['acknowledged',delivered],['backupFailedCount',failed],['pending',pending]]});
+  } else { showBackupUnconfirmed(); return; }
+  backupAttempt = undefined;
+}
 function backupEvidence(sessionOnly = false) {
   const summary = element('p',undefined,'backup-evidence');
   summary.dataset.backupEvidence = sessionOnly ? 'local' : 'summary';
@@ -3023,7 +3252,7 @@ function updateBackupEvidence() {
       (state.storage?.limit > 0 && state.storage.bytes / state.storage.limit >= 0.8) ||
       (state.storage?.filesystemCapacity > 0 && state.storage.filesystemBytes / state.storage.filesystemCapacity >= 0.8));
     const start = screen.querySelector('[data-manual-backup-start]');
-    start.disabled = !reachable || sync?.sending || !sync?.pending || Boolean(state.session || capture || sessionRecovery || registryUncertain);
+    start.disabled = !reachable || sync?.sending || Boolean(state.session || capture || sessionRecovery || registryUncertain);
     start.textContent = t(sync?.phase === 'failed' ? 'retry' : 'backupAll');
   }
   if (!flash.hidden && flash.dataset.message === 'backupRequested' && reachable && sync?.pending === 0) flash.hidden = true;
@@ -3034,9 +3263,32 @@ function backup() {
     if (state.session || capture || sessionRecovery || registryUncertain) {
       if (manual) throw new Error('BACKUP_NOT_IDLE');
     }
-    const result = await api.request(manual ? 'sync/start' : 'sync/retry',{});
-    if (manual && result.scheduled) state.sync = {...state.sync,sending:true,phase:'running',total:result.pending,delivered:0,failed:0};
-    status(result.scheduled === true ? manual ? 'backupStarted' : 'backupRequested' : 'healthQueueEmpty');
+    const correlated = manual && state.capabilities.includes('backup-attempt');
+    const id = correlated ? Array.from(crypto.getRandomValues(new Uint8Array(16)),byte => byte.toString(16).padStart(2,'0')).join('') : undefined;
+    if (id) backupAttempt = {id};
+    let result;
+    try {
+      result = await api.request(manual ? 'sync/start' : 'sync/retry',id ? {attempt:id} : {});
+    } catch (error) {
+      if (id && error.message === 'CONNECTION_FAILED') {
+        showBackupUnconfirmed();
+        wakeEventPoll?.();
+        return;
+      }
+      if (id) backupAttempt = undefined;
+      throw error;
+    }
+    if (manual && result.scheduled) {
+      state.sync = {...state.sync,sending:true,phase:'running',total:result.pending,delivered:0,failed:0};
+      if (!id || result.attempt === id) {
+        if (id) backupAttempt.accepted = true;
+        status('backupStarted');
+      }
+      else showBackupUnconfirmed();
+    } else {
+      backupAttempt = undefined;
+      status(result.scheduled ? 'backupRequested' : 'backupOutcomeEmpty');
+    }
     wakeEventPoll?.();
     updateBackupEvidence();
   });
@@ -3135,6 +3387,8 @@ function home() {
 }
 function connectionLabel() {
   if (!navigator.onLine) return 'offlineDevice';
+  const lease = selectedLease();
+  if (lease && (!lease.active || lease.yielding)) return 'READER_STANDBY';
   if (pendingReconnect || reconnectProbe || profileSwitching) return 'reconnecting';
   return reachable ? 'connected' : api ? 'connectionStale' : 'offlineDevice';
 }
@@ -3142,7 +3396,7 @@ function connectionTone(label) {
   return label === 'connected' ? 'ready' : label === 'offlineDevice' ? 'problem' : 'waiting';
 }
 function compatibility() {
-  if (!api || !reachable || reconnectProbe || !navigator.onLine) return 'unknown';
+  if (!api || !reachable || !api.readerAllowed() || reconnectProbe || !navigator.onLine) return 'unknown';
   const mode = readerCompatibility(state);
   return epochUnverified && mode !== 'incompatible' ? 'unknown' : mode;
 }
@@ -3225,6 +3479,7 @@ function render() {
   updateRegistryRecovery();
   updateWorkConnection();
   updateBackupEvidence();
+  updateStandbyNotice();
   if (selection) {
     const search = screen.querySelector('[data-equipment-search]');
     search?.focus({preventScroll:true});
@@ -3234,23 +3489,42 @@ function render() {
 document.querySelector('#language').addEventListener('click',() => {
   language = language === 'th' ? 'en' : 'th';
   localStorage.setItem('campus-language',language);
-  if (!flash.hidden) status(flash.dataset.message,flash.classList.contains('error'),Number(flash.dataset.httpStatus) || undefined);
+  if (!flash.hidden) updateToast();
+  if (scanPopup?.isConnected) {
+    const scan = popupScan;
+    clearScanFeedback();
+    scanFeedback(scan);
+  }
   render();
 });
 document.addEventListener('visibilitychange',() => {
-  if (document.hidden) backgroundRequest?.controller.abort();
-  else wakeEventPoll?.();
+  if (document.hidden) {
+    takeoverRequest?.abort();
+    backgroundRequest?.controller.abort();
+    void selectedLease()?.yield();
+  } else if (selectedLease()?.active) wakeEventPoll?.();
+  else if (selectedLease()) void claimVisibleReader();
+  else if (!api) void reconnectOnLaunch();
+});
+window.addEventListener('pagehide',() => {
+  takeoverRequest?.abort();
+  void selectedLease()?.yield();
+});
+window.addEventListener('pageshow',event => {
+  if (event.persisted && !document.hidden) void claimVisibleReader();
 });
 window.addEventListener('offline',() => {
   backgroundRequest?.controller.abort();
   reachable = false;
+  showBackupUnconfirmed();
   updateWorkConnection();
   redrawEquipment?.();
   updateBackupEvidence();
   if (page === 'home') render();
 });
 window.addEventListener('online',() => {
-  if (api) wakeEventPoll?.();
+  if (selectedLease() && !selectedLease().active) void claimVisibleReader();
+  else if (api) wakeEventPoll?.();
   else if (launchRetry) {
     clearTimeout(launchRetry);
     void reconnectOnLaunch(true);
